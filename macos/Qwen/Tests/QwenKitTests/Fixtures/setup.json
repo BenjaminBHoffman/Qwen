@@ -1,0 +1,68 @@
+{
+  "checks": [
+    {
+      "detail": "off",
+      "fix": "Set email.user in config/mail.yaml to use email.",
+      "name": "email",
+      "ok": false
+    }
+  ],
+  "fields": [
+    {
+      "choices": [],
+      "help": "Empty turns email off.",
+      "key": "user",
+      "kind": "text",
+      "label": "Gmail address",
+      "value": ""
+    },
+    {
+      "choices": [],
+      "help": "",
+      "key": "name",
+      "kind": "text",
+      "label": "Your name on emails",
+      "value": ""
+    },
+    {
+      "choices": [],
+      "help": "Sixteen letters from Google; the spaces don't matter.",
+      "key": "password",
+      "kind": "secret",
+      "label": "App password",
+      "value": ""
+    },
+    {
+      "choices": [
+        "read",
+        "draft",
+        "send"
+      ],
+      "help": "",
+      "key": "permission",
+      "kind": "choice",
+      "label": "With your email, Qwen may",
+      "value": "read"
+    },
+    {
+      "choices": [
+        "read",
+        "add"
+      ],
+      "help": "",
+      "key": "calendar",
+      "kind": "choice",
+      "label": "With your calendar, Qwen may",
+      "value": "add"
+    }
+  ],
+  "intro": "Qwen reads your email, and drafts or sends it if you let it, through an app password: in your Google account, under Security, 2-Step Verification, App passwords, make one called Qwen and paste it here. Qwen signs in with it before keeping it, and keeps it only in the Keychain. Mail stays on this Mac: only the local model reads it. The calendar is the Calendar app's, with every account it syncs.",
+  "links": [
+    {
+      "label": "Make an app password",
+      "url": "https://myaccount.google.com/apppasswords"
+    }
+  ],
+  "name": "mail",
+  "title": "Email and calendar"
+}

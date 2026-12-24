@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from assistant.core.decisions import Decisions, DecisionError
+from assistant.core.decisions import DecisionError, Decisions
 from assistant.core.llm import LLM, Completion, Request
 from assistant.core.modelref import ModelRef
 from assistant.plugins.jobs import kev

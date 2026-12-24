@@ -10,15 +10,16 @@ Guarantees:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
 import logging
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
 from ...core.actionlog import Record
 from ...core.fsutil import read_json, write_json
-from ...core.memory import Memory
+from ...core.llm import PlanLimitReached
+from ...core.memory import Memory, tokens
 from ...core.plugin import (
     Action,
     BriefSection,
@@ -33,12 +34,9 @@ from ...core.plugin import (
     Task,
     number,
 )
-from ...core.settings import ConfigError
-from ...core.llm import PlanLimitReached
-from ...core.memory import tokens
-from . import codes, inbox, leads
+from ...core.settings import ConfigError, Home, load_settings
+from . import codes, inbox, leads, review_screen
 from . import discovery as discovery_module
-from . import review_screen
 from .accounts import Accounts, AccountsError
 from .actions import AnsweringDialog
 from .browser import open_browser
@@ -77,11 +75,11 @@ class JobsPlugin(Plugin):
 
     def actions(self) -> list[Action]:
         return [
-            Action("status", "Say how the job search is going", run=self._status,
+            Action("status", "Say how the job search is going", lookup=True, run=self._status,
                    quick=(r"(?:job )?(?:search )?status", r"how(?:'s| is) the job search(?: going)?")),
             Action("find", "Look for new jobs", run=self._find,
                    quick=(r"(?:find|look for|search for) (?:new |some )?jobs?", r"any new jobs")),
-            Action("matches", "List the best new matches", run=self._matches,
+            Action("matches", "List the best new matches", lookup=True, run=self._matches,
                    quick=(r"(?:show|list) (?:me )?(?:the |my )?(?:best |top )?(?:job )?matches",)),
             Action("pause", "Pause applying for some days", slots=("days",), run=self._pause,
                    quick=(r"pause (?:applying|applications|the job search)(?: for)? (?P<days>[\w-]+(?: \w+)?) days?",)),
@@ -92,7 +90,7 @@ class JobsPlugin(Plugin):
                           r"apply to (?P<count>[\w-]+) (?:new |more |of the )?jobs?")),
             Action("apply_job", "Apply to one job by name", slots=("job",), run=self._apply_job,
                    quick=(r"apply to the (?P<job>.+?) (?:job|role|position)",)),
-            Action("queue", "List the applications waiting for review", run=self._queue,
+            Action("queue", "List the applications waiting for review", lookup=True, run=self._queue,
                    quick=(r"(?:what'?s in |show |list )?(?:the |my )?(?:review )?queue",
                           r"what'?s waiting for (?:me|review)")),
             Action("answer", "Answer the questions applications are waiting on", run=self._answer,
@@ -369,8 +367,8 @@ class JobsPlugin(Plugin):
                                                                   domains=domains))
             elif name == "webmail":
                 tab = page.context.new_page()
-                sources.append(lambda since: codes.find_code(codes.webmail_messages(tab, since=since, domains=domains),
-                                                             since=since, domains=domains))
+                sources.append(lambda since, tab=tab: codes.find_code(
+                    codes.webmail_messages(tab, since=since, domains=domains), since=since, domains=domains))
         return sources
 
     def evaluate(self, candidate: str, *, step: str = "both") -> str:
@@ -455,11 +453,13 @@ class JobsPlugin(Plugin):
 
     def agent_apply(self, url: str, *, confirm: Callable[[str], bool], client: Any = None) -> Reply:
         """Apply with the browser agent, in a run the owner is watching (FR-G16); off unless browser_agent is on."""
+        from ...core.webagent import is_local
         from .agent import BrowserAgent
 
         settings = load_jobs_settings(self.paths)
-        if not settings.browser_agent.enabled or not settings.browser_agent.model:
-            raise ConfigError(f"{self.paths.settings}: browser_agent is off; set enabled: true and a Claude model.")
+        if not settings.browser_agent.enabled:
+            raise ConfigError(f"{self.paths.settings}: browser_agent is off; set enabled: true to use it.")
+        model = settings.browser_agent.model or load_settings(Home(self.ctx.home)).browser.model
         match = self.find_link(url) or {"key": f"agent:{normalize_url(url)}", "company": urlsplit(url).hostname or "",
                                         "title": "a role", "url": url, "score": 0, "description": ""}
         runner = self.runner(settings)
@@ -468,7 +468,7 @@ class JobsPlugin(Plugin):
         who = contact(profile)
         base = self.paths.master_tex.read_text(encoding="utf-8")
         resume, _ok = runner._resume(match["key"], match, base, hide_contacts(base, who).fields.values(), notes)
-        if client is None:
+        if client is None and not is_local(model):
             try:
                 import anthropic  # type: ignore[import-not-found]
             except ImportError:
@@ -476,8 +476,8 @@ class JobsPlugin(Plugin):
             client = anthropic.Anthropic()
         with self.open_page(settings) as page:
             page.goto(url, wait_until="domcontentloaded")
-            result = BrowserAgent(client=client, model=settings.browser_agent.model, page=page, url=url,
-                                  profile=profile, resume=resume, confirm=confirm).run()
+            result = BrowserAgent(client=client, model=model, page=page, url=url, profile=profile, resume=resume,
+                                  confirm=confirm, llm=self.ctx.llm).run()
         if result.submitted:
             company = match["company"] or urlsplit(url).hostname or "the company"
             self.history.record(company=company, title=match["title"], url=url, adapter="agent", status="submitted")
@@ -524,4 +524,3 @@ class JobsPlugin(Plugin):
 
     def _events_since(self, kind: str, since: datetime) -> int:
         return sum(1 for event in self.history.events(since) if event.kind == kind)
-

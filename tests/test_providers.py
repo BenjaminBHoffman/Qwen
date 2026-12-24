@@ -54,9 +54,9 @@ class MagnitudeTests(TempDirTestCase):
     def test_magnitude_is_the_openai_compatible_local_backend_at_its_own_address(self) -> None:
         reply = {"choices": [{"message": {"role": "assistant", "content": '{"ok": true}'}}],
                  "usage": {"prompt_tokens": 9, "completion_tokens": 3}}
-        with StandIn(json_answer(reply)) as server:
-            with mock.patch.dict(os.environ, {"MAGNITUDE_URL": f"{server.url}/inference/v1"}):
-                done = default_backends()["magnitude"].complete(ModelRef.parse("magnitude/qwen4"), request())
+        with (StandIn(json_answer(reply)) as server,
+              mock.patch.dict(os.environ, {"MAGNITUDE_URL": f"{server.url}/inference/v1"})):
+            done = default_backends()["magnitude"].complete(ModelRef.parse("magnitude/qwen4"), request())
         self.assertEqual(server.requests[0].path, "/inference/v1/chat/completions")
         self.assertEqual(done.text, '{"ok": true}')
         self.assertTrue(MAGNITUDE_URL.startswith("http://127.0.0.1:10100/"))

@@ -88,9 +88,8 @@ class OptionTests(unittest.TestCase):
 class ControlTests(TempDirTestCase):
     def test_one_run_at_a_time(self) -> None:
         lock_path = self.tmp / "run.lock"
-        with RunLock(lock_path, clock=lambda: ASKED):
-            with self.assertRaises(AlreadyRunning) as caught, RunLock(lock_path):
-                pass
+        with RunLock(lock_path, clock=lambda: ASKED), self.assertRaises(AlreadyRunning) as caught, RunLock(lock_path):
+            pass
         self.assertIn("2026-12-14T10:00:00+00:00", str(caught.exception))
         with RunLock(lock_path):
             pass

@@ -25,7 +25,26 @@ Guarantees:
 - Reports and the pairing page are rendered with all text escaped; links go only to https:// pages and /artifacts/
   reports.
 - ``data/voice.json`` (the port and token, for ``assistant brief``) is chmod 600 and removed when the server stops.
+- With a lifecycle (Q-LIFE), the owner's requests, the wake phrase, and the Wake button make Qwen awake; its own
+  replies don't. ``/api/lifecycle`` shows the state and takes wake, doze, and sleep (with the token, and a device key
+  from other devices); ``/api/lifecycle/need`` starts a model for another program on the Mac, never for a remote one.
 - Requests are attributed in the action log to ``voice`` or ``device:NAME`` (FR-D5).
+- A request whose ``Accept`` asks for ``text/event-stream`` gets its answer as it's ready (Q-CONV1): server-sent
+  events ``heard``, ``say`` (a sentence of the brain's answer, to speak at once), ``reply`` (a whole reply), and
+  ``done`` (the state, whether to listen again, and the turn's timings). Without it the answer is one JSON object,
+  as before (Siri, Terminal, older windows). A new request from the same device cancels its turn still in flight,
+  and a window that hangs up stops the turn, and the model, at the next piece (Q-CONV6).
+- ``/api/stream`` is the Mac app's audio channel (Q-APP6, Q6b): a WebSocket on this Mac only, with the token; the
+  core finds the turns, recognizes them, answers, and streams Qwen's voice back (``voice/stream.py``). While one is
+  open, pushed events say so (``app``), and the Mac's own browser window shows them without saying them, since the
+  app says them; other devices' windows still do.
+- ``/api/app/...`` is the Mac app's API (Q7, ``voice/appapi.py``): this Mac only, with the token, and no Origin but
+  the server's own.
+- Announcements (Q-NOTE): events say whether to speak, for how long to listen after, and what an approval's Approve
+  and Decline answer. A window reports what it did with one (``/api/heard``: said it, will say it when free, or Got
+  it), which tells the announcer whether anyone heard. ``/api/approvals`` lists what waits for the owner and
+  ``/api/decide`` answers one, apart from the conversation, so a link from a notification only opens the window: the
+  decision is the owner's tap there, with the token (and a device key from other devices).
 
 Security assumptions: the token is readable only by pages from this origin, and must travel in a custom header, so
 another website can neither read nor send it. Programs running as the owner on the Mac are trusted as far as the local
@@ -36,13 +55,16 @@ from __future__ import annotations
 
 import hmac
 import html
+import io
 import json
 import logging
 import re
 import secrets
 import threading
+import time
+import wave
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from email.message import Message
@@ -53,8 +75,10 @@ from typing import Any, Protocol
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from ..core.actionlog import source
+from ..core.announce import KINDS, Announcement, Announcer
 from ..core.artifacts import ArtifactNotFound, Artifacts
 from ..core.fsutil import PRIVATE, write_json
+from ..core.lifecycle import Lifecycle, ResourceError
 from ..core.plugin import Reply
 from ..core.redact import scrub
 from ..core.remote import (
@@ -66,32 +90,27 @@ from ..core.remote import (
     key_from_cookie,
     login_allowed,
 )
+from . import wsproto
 from .engines import Speaker, Transcriber, WakeDetector
 from .speech import SpeechError
-from .wsproto import WebSocket, WebSocketError, upgrade
+from .stream import AudioSession
 
 log = logging.getLogger(__name__)
 
 MAX_UPLOAD = 25 * 1024 * 1024
+APP_UPLOAD_LIMIT = 12 * 1024 * 1024
+NEED_SECONDS = 600.0
+LISTENING = "I'm listening."
 CSP = "default-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
-_HOST = re.compile(r"[A-Za-z0-9.-]+(?::\d{1,5})?")
-
-
-def _csp(host: str) -> str:
-    """The policy, with this server's own WebSocket address allowed by name (older Safari doesn't count it as
-    ``'self'``). ``host`` has already passed the host allow-list; anything unusual just leaves it out."""
-    if not _HOST.fullmatch(host):
-        return CSP
-    return f"{CSP}; connect-src 'self' ws://{host} wss://{host}"
-
-
 REMOTE_HEADERS = (
     "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded",
     "tailscale-user-login", "tailscale-user-name", "tailscale-user-profile-pic",
 )
 _SESSION = re.compile(r"[A-Za-z0-9-]{1,64}")
+_TARGET = re.compile(r"\d{1,9}|task \d{1,9}")
 _REPORT_LINK = re.compile(r"/artifacts/[A-Za-z0-9_][A-Za-z0-9_.-]*\.md")
 _INLINE = re.compile(
+    r"!\[(?P<alt>[^\]]*)\]\((?P<src>/artifacts/[A-Za-z0-9_][A-Za-z0-9_.-]*\.png)\)|"
     r"\[(?P<label>[^\]]+)\]\((?P<url>[^)\s]+)\)|\*\*(?P<bold>.+?)\*\*|`(?P<code>[^`]+)`|(?P<bare>https://[^\s<>()]+)"
 )
 ICON_SVG = (
@@ -102,16 +121,23 @@ ICON_SVG = (
 
 
 class Conversation(Protocol):
-    """The assistant as the server sees it: requests in, replies out, and its state for the quick replies."""
+    """The assistant as the server sees it: requests in, replies out, its state for the quick replies, and what waits
+    for the owner's approval, with a way to answer it."""
 
     def handle(self, text: str, *, spoken: bool) -> list[Reply]: ...
 
     def status(self) -> Mapping[str, bool]: ...
 
+    def pending(self) -> list[dict[str, str]]: ...
+
+    def decide(self, target: str, yes: bool) -> Reply: ...
+
+    def stream(self, text: str, *, spoken: bool, cancel: threading.Event | None = None) -> Iterator[Any]: ...
+
 
 @dataclass(frozen=True)
 class VoiceSettings:
-    name: str = "Assistant"
+    name: str = "Qwen"
     port: int = 8765
     speak_replies: bool = True
     speech_rate: float = 1.0
@@ -122,16 +148,24 @@ class VoiceSettings:
     hands_free: bool = False
     tailnet_host: str = ""
     allowed_logins: tuple[str, ...] = ()
-    persona: str = ""
 
 
 @dataclass(frozen=True)
 class PushedEvent:
+    """``speak``: say it (quiet hours and Focus only show it); ``listen``: listen this long for an answer after saying
+    it; ``kind`` and ``target``: an announcement's kind, and what an approval's Approve and Decline answer."""
+
     id: int
     at: str
     say: str
     show: str
     follow_up: bool
+    where: str = ""
+    kind: str = ""
+    speak: bool = True
+    target: str = ""
+    listen: float = 0.0
+    app: bool = False
 
 
 class EventFeed:
@@ -142,11 +176,12 @@ class EventFeed:
         self._events: deque[PushedEvent] = deque(maxlen=keep)
         self._last = 0
 
-    def push(self, say: str, show: str = "", follow_up: bool = False) -> PushedEvent:
+    def push(self, say: str, show: str = "", follow_up: bool = False, where: str = "", *, kind: str = "",
+             speak: bool = True, target: str = "", listen: float = 0.0, app: bool = False) -> PushedEvent:
         with self._lock:
             self._last += 1
             event = PushedEvent(self._last, datetime.now().astimezone().isoformat(timespec="seconds"), say, show,
-                                follow_up)
+                                follow_up, where, kind, speak, target, listen, app)
             self._events.append(event)
             return event
 
@@ -172,7 +207,8 @@ class VoiceServer:
         transcriber: Transcriber | None = None,
         speaker: Speaker | None = None,
         wake: WakeDetector | None = None,
-        duplex: Callable[[WebSocket, Device | None], None] | None = None,
+        lifecycle: Lifecycle | None = None,
+        clock: Callable[[], float] = time.monotonic,
         host: str = "127.0.0.1",
     ) -> None:
         if host != "127.0.0.1":
@@ -187,11 +223,20 @@ class VoiceServer:
         self.transcriber = transcriber
         self.speaker = speaker
         self.wake = wake
-        self.duplex = duplex
+        self.lifecycle = lifecycle
+        self.announcer: Announcer | None = None
+        self.app_api: Any = None
+        self.request_stop: Callable[[], None] | None = None
+        self._app_streams = 0
+        self._inflight: dict[str, threading.Event] = {}
+        self._lock = threading.Lock()
+        self._clock = clock
+        self._speaking_until = 0.0
+        self._speech_lock = threading.Lock()
         self.token = secrets.token_urlsafe(32)
         self.events = EventFeed()
-        self._static = {name: _resource(name) for name in ("page.html", "page.css", "page.js", "wake-worklet.js",
-                                                             "duplex-worklet.js", "icon.png")}
+        self._static = {name: _resource(name)
+                        for name in ("page.html", "page.css", "page.js", "wake-worklet.js", "icon.png")}
         self._httpd = _Server(("127.0.0.1", settings.port), self)
         self._thread: threading.Thread | None = None
         self._stopped = False
@@ -219,13 +264,81 @@ class VoiceServer:
         if self.state_path is not None:
             self.state_path.unlink(missing_ok=True)
 
-    def push(self, say: str, show: str = "", follow_up: bool = False) -> PushedEvent:
-        """Tell the window something: a finished task, a notification, the brief."""
-        return self.events.push(say, show, follow_up)
+    def push(self, say: str, show: str = "", follow_up: bool = False, where: str = "", *, kind: str = "",
+             speak: bool = True, target: str = "", listen: float = 0.0) -> PushedEvent:
+        """Tell the windows something (the announcer's way out, and "I'm listening."). ``where="mac"`` makes only the
+        window on the Mac act on it (speak, then listen); the others just show it."""
+        return self.events.push(say, show, follow_up, where, kind=kind, speak=speak, target=target, listen=listen,
+                                app=self.app_connected)
+
+    def app_stream(self, change: int) -> None:
+        """The Mac app's audio stream opened (+1) or closed (-1)."""
+        with self._lock:
+            self._app_streams = max(0, self._app_streams + change)
+
+    @property
+    def app_connected(self) -> bool:
+        """Whether the Mac app's audio stream is open, so the app says announcements on the Mac."""
+        with self._lock:
+            return self._app_streams > 0
+
+    def spoke(self, seconds: float) -> None:
+        """Qwen is saying a sentence this long, after any it's still saying (the window plays them in turn)."""
+        with self._speech_lock:
+            self._speaking_until = max(self._speaking_until, self._clock()) + max(seconds, 0.0)
+        if self.lifecycle is not None:
+            self.lifecycle.talk_for(max(seconds, 0.0))
+
+    @property
+    def speaking(self) -> bool:
+        """Whether Qwen is speaking now; the wake listener ignores the phrase meanwhile (Q-WAKE2)."""
+        with self._speech_lock:
+            return self._clock() < self._speaking_until
 
     @property
     def speech_ready(self) -> bool:
-        return self.transcriber is not None and bool(getattr(self.transcriber, "available", False))
+        """Speech can be recognized: the model is loaded, or the lifecycle can load it on the first recording."""
+        engine = self.transcriber
+        if engine is None:
+            return False
+        if getattr(engine, "available", False):
+            return True
+        return self.lifecycle is not None and hasattr(engine, "unload") and not getattr(engine, "problem", "")
+
+    def touch(self, device: Device | None) -> None:
+        """The owner asked for something, so Qwen is awake (Q-LIFE2), and they've answered what was just announced
+        (Q-NOTE3). Qwen's own replies never call this."""
+        if self.lifecycle is not None:
+            self.lifecycle.interaction(f"device:{device.name}" if device else "the Mac")
+        if self.announcer is not None:
+            self.announcer.owner_active()
+
+    def warm_voice(self) -> None:
+        """Start loading the voice again after a sleep; this sentence uses the device's own voice meanwhile."""
+        if self.lifecycle is not None and self.speaker is not None and hasattr(self.speaker, "start"):
+            self.speaker.start()
+
+    def voice(self, text: str) -> bytes | None:
+        """A sentence in the natural voice as WAV, counted as Qwen speaking; ``None`` when the voice isn't ready, so
+        the device says it with its own (and the voice starts loading again)."""
+        if not self.voice_ready:
+            self.warm_voice()
+            return None
+        speaker = self.speaker
+        assert speaker is not None
+        try:
+            audio = speaker.wav(text)
+        except Exception:
+            log.exception("Voicing a sentence failed")
+            return None
+        if not audio:
+            return None
+        self.spoke(wav_seconds(audio))
+        return audio
+
+    @staticmethod
+    def seconds_of(audio: bytes) -> float:
+        return wav_seconds(audio)
 
     @property
     def voice_ready(self) -> bool:
@@ -258,10 +371,59 @@ class VoiceServer:
         return {
             "busy": bool(status.get("busy")), "confirming": bool(status.get("confirming")),
             "answering": bool(status.get("answering")), "speech": self.speech_ready, "tts": self.voice_ready,
-            "wake": self.wake_ready,
+            "wake": self.wake_ready, "speaking": self.speaking,
         }
 
+    def converse_stream(self, text: str, *, spoken: bool, device: Device | None, recognized_ms: float | None = None,
+                        cancel: threading.Event | None = None) -> Iterator[dict[str, Any]]:
+        """One turn as events (see the module), ending with ``done``; never raises into the writer. ``cancel``
+        stops it (the audio stream's own); a new turn from the same device stops it too."""
+        self.touch(device)
+        key = device.name if device else ""
+        cancel = cancel or threading.Event()
+        with self._lock:
+            earlier = self._inflight.get(key)
+            if earlier is not None:
+                earlier.set()
+            self._inflight[key] = cancel
+        began, first, follow_up = self._clock(), None, False
+        try:
+            if recognized_ms is not None:
+                yield {"type": "heard", "text": text}
+            with source(f"device:{device.name}" if device else "voice"):
+                pieces = self.conversation.stream(text, spoken=spoken, cancel=cancel)
+                try:
+                    for piece in pieces:
+                        first = self._clock() - began if first is None else first
+                        if isinstance(piece, Reply):
+                            follow_up = piece.follow_up
+                            if piece.say or piece.show:
+                                yield {"type": "reply", "say": piece.say, "show": piece.show,
+                                       "follow_up": piece.follow_up}
+                        else:
+                            follow_up = False
+                            yield {"type": "say", "text": str(getattr(piece, "text", piece))}
+                finally:
+                    close = getattr(pieces, "close", None)
+                    if callable(close):
+                        close()
+        except Exception:
+            log.exception("The conversation failed on a request")
+            yield {"type": "reply", "say": "Sorry, something went wrong on the Mac.",
+                   "show": "The details are in the assistant's log.", "follow_up": False}
+        finally:
+            with self._lock:
+                if self._inflight.get(key) is cancel:
+                    del self._inflight[key]
+        timing = {"first_ms": round((first or 0.0) * 1000), "total_ms": round((self._clock() - began) * 1000)}
+        if recognized_ms is not None:
+            timing["recognized_ms"] = round(recognized_ms)
+        log.info("A turn: first words after %d ms, done after %d ms%s.", timing["first_ms"], timing["total_ms"],
+                 f", heard in {timing['recognized_ms']} ms" if "recognized_ms" in timing else "")
+        yield {"type": "done", "state": self.state(), "follow_up": follow_up, "timing": timing}
+
     def converse(self, text: str, *, spoken: bool, device: Device | None) -> dict[str, Any]:
+        self.touch(device)
         try:
             with source(f"device:{device.name}" if device else "voice"):
                 replies = list(self.conversation.handle(text, spoken=spoken))
@@ -280,7 +442,7 @@ class VoiceServer:
             "speech_rate": self.settings.speech_rate, "voice_name": self.settings.voice_name,
             "follow_up": self.settings.follow_up, "follow_up_seconds": self.settings.follow_up_seconds,
             "barge_in": self.settings.barge_in, "after": self.events.last_id, "state": self.state(),
-            "duplex": self.duplex is not None, "persona": self.settings.persona,
+            "lifecycle": self.lifecycle is not None,
         }
         page = self._static["page.html"].decode("utf-8")
         return page.replace("{{title}}", html.escape(self.settings.name)).replace("{{config}}", _script_json(config))
@@ -312,6 +474,15 @@ class VoiceServer:
             "icons": [{"src": "/icon.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
                       {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"}],
         }).encode("utf-8")
+
+
+def wav_seconds(data: bytes) -> float:
+    """How long a WAV plays; 0 when it can't be read."""
+    try:
+        with wave.open(io.BytesIO(data)) as clip:
+            return clip.getnframes() / float(clip.getframerate() or 1)
+    except (wave.Error, EOFError):
+        return 0.0
 
 
 def render_markdown(markdown: str) -> str:
@@ -376,7 +547,9 @@ def _inline(text: str) -> str:
     position = 0
     for found in _INLINE.finditer(text):
         parts.append(html.escape(text[position : found.start()]))
-        if found["label"] is not None:
+        if found["src"] is not None:
+            parts.append(f'<img src="{html.escape(found["src"])}" alt="{html.escape(found["alt"])}" loading="lazy">')
+        elif found["label"] is not None:
             url = found["url"]
             parts.append(_link(found["label"], url) if _safe_url(url) else html.escape(found.group(0)))
         elif found["bold"] is not None:
@@ -473,6 +646,8 @@ class _Handler(BaseHTTPRequestHandler):
                 handler(self)
             elif self.command == "GET" and self.route.startswith("/artifacts/"):
                 self._artifact()
+            elif self.command in ("GET", "POST") and self.route.startswith("/api/app/"):
+                self._app_call()
             else:
                 raise _HttpError(404, "There's nothing here.")
         except _HttpError as exc:
@@ -542,7 +717,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", _csp(self.headers.get("Host", "")))
+        self.send_header("Content-Security-Policy", CSP)
         for name, value in (headers or {}).items():
             self.send_header(name, value)
         self.end_headers()
@@ -551,6 +726,30 @@ class _Handler(BaseHTTPRequestHandler):
     def _send_json(self, status: int, value: Any) -> None:
         self._send(status, json.dumps(value).encode("utf-8"), "application/json")
 
+    def _streams(self) -> bool:
+        return "text/event-stream" in (self.headers.get("Accept") or "")
+
+    def _send_events(self, events: Iterator[dict[str, Any]]) -> None:
+        """Server-sent events, each written as it comes; the connection closes after, so no length is needed. A
+        window that hangs up (an interruption) ends the turn: the events are closed, which stops the model."""
+        self.send_response(200)
+        for name, value in (("Content-Type", "text/event-stream; charset=utf-8"), ("Cache-Control", "no-store"),
+                            ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"),
+                            ("Content-Security-Policy", CSP), ("Connection", "close")):
+            self.send_header(name, value)
+        self.end_headers()
+        self.close_connection = True
+        try:
+            for event in events:
+                self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+                self.wfile.flush()
+        except OSError:
+            log.info("The window hung up mid-answer, so the turn stopped.")
+        finally:
+            close = getattr(events, "close", None)
+            if callable(close):
+                close()
+
     def _send_page(self, status: int, page: str) -> None:
         self._send(status, page.encode("utf-8"), "text/html; charset=utf-8")
 
@@ -558,7 +757,7 @@ class _Handler(BaseHTTPRequestHandler):
         if getattr(self, "route", "").startswith("/api/"):
             self._send_json(status, {"error": message})
         else:
-            self._send_page(status, _shell("Assistant", f"<h1>{status}</h1><p>{html.escape(message)}</p>"))
+            self._send_page(status, _shell(self.app.settings.name, f"<h1>{status}</h1><p>{html.escape(message)}</p>"))
 
     def _window(self) -> None:
         if self.remote:
@@ -593,7 +792,9 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError:
             after = 0
         events = self.app.events.after(after)
-        self._send_json(200, {"events": [asdict(event) for event in events], "last": self.app.events.last_id})
+        lifecycle = self.app.lifecycle.state if self.app.lifecycle is not None else ""
+        self._send_json(200, {"events": [asdict(event) for event in events], "last": self.app.events.last_id,
+                              "lifecycle": lifecycle})
 
     def _state(self) -> None:
         self._api(post=False)
@@ -604,6 +805,9 @@ class _Handler(BaseHTTPRequestHandler):
         text = str(self._json().get("text") or "").strip()[:2000]
         if not text:
             raise _HttpError(400, "There's nothing to say.")
+        if self._streams():
+            self._send_events(self.app.converse_stream(text, spoken=False, device=device))
+            return
         self._send_json(200, self.app.converse(text, spoken=False, device=device))
 
     def _audio(self) -> None:
@@ -612,9 +816,11 @@ class _Handler(BaseHTTPRequestHandler):
             raise _HttpError(
                 503, "Speech recognition isn't set up on the Mac; type instead, or run `assistant doctor`."
             )
+        self.app.touch(device)
         audio = self._read(MAX_UPLOAD)
         transcriber = self.app.transcriber
         assert transcriber is not None
+        began = time.monotonic()
         try:
             kind = self.headers.get("Content-Type") or "application/octet-stream"
             heard = transcriber.transcribe(audio, kind).strip()
@@ -624,42 +830,20 @@ class _Handler(BaseHTTPRequestHandler):
             why = detail if isinstance(exc, SpeechError) else f"{type(exc).__name__}: {detail}"
             raise _HttpError(502, f"Speech recognition failed on that recording ({scrub(why)}); please try "
                                   "again.") from None
+        recognized = (time.monotonic() - began) * 1000
         if not heard:
             self._send_json(200, {"heard": "", "replies": [{"say": "I didn't catch that.", "show": "",
                                                               "follow_up": False}], "state": self.app.state()})
             return
+        if self._streams():
+            self._send_events(self.app.converse_stream(heard, spoken=True, device=device, recognized_ms=recognized))
+            return
         self._send_json(200, self.app.converse(heard, spoken=True, device=device))
-
-    def _duplex(self) -> None:
-        """Live conversation: the same origin, token, and device checks as every API, then a WebSocket."""
-        if self.app.duplex is None:
-            raise _HttpError(404, "Live conversation is off; set voice.duplex: true in assistant.yaml.")
-        self._origin(required=True)
-        offered = [part.strip() for part in (self.headers.get("Sec-WebSocket-Protocol") or "").split(",")]
-        if len(offered) != 2 or offered[0] != "assistant" or not _same(offered[1], self.app.token):
-            raise _HttpError(401, "This page is out of date; reload it.")
-        device = self._paired_device()
-        try:
-            socket = upgrade(self, protocol="assistant")
-        except WebSocketError:
-            raise _HttpError(400, "Live conversation needs a WebSocket connection.") from None
-        try:
-            self.app.duplex(socket, device)
-        except Exception:
-            log.exception("The live conversation failed")
-            socket.close(1011)
 
     def _tts(self) -> None:
         self._api(post=True)
         text = str(self._json().get("text") or "").strip()[:600]
-        audio = None
-        if text and self.app.voice_ready:
-            speaker = self.app.speaker
-            assert speaker is not None
-            try:
-                audio = speaker.wav(text)
-            except Exception:
-                log.exception("Voicing a sentence failed")
+        audio = self.app.voice(text) if text else None
         if not audio:
             raise _HttpError(503, "The natural voice isn't available for that; the window will use the system voice.")
         self._send(200, audio, "audio/wav")
@@ -675,6 +859,8 @@ class _Handler(BaseHTTPRequestHandler):
         detector = self.app.wake
         assert detector is not None
         score, woke = detector.feed(session, pcm)
+        if woke and self.app.lifecycle is not None:
+            self.app.lifecycle.wake("the wake phrase")
         self._send_json(200, {"score": round(float(score), 3), "wake": bool(woke)})
 
     def _ask(self) -> None:
@@ -697,18 +883,155 @@ class _Handler(BaseHTTPRequestHandler):
         })
 
     def _push(self) -> None:
+        """Another program on the Mac tells the owner something (``assistant brief``): an announcement like any."""
         if self.remote:
             raise _HttpError(403, "Pushing to the window works only on the Mac itself.")
         self._origin(required=False)
         if not _same(self.headers.get("X-Assistant-Token") or "", self.app.token):
             raise _HttpError(401, "The token doesn't match the running voice server.")
         body = self._json()
-        event = self.app.push(str(body.get("say") or ""), str(body.get("show") or ""), bool(body.get("follow_up")))
+        say, show = str(body.get("say") or "")[:2000], str(body.get("show") or "")[:20_000]
+        if self.app.announcer is not None:
+            kind = str(body.get("kind") or "info")
+            self.app.announcer.announce(Announcement(say, show, kind=kind if kind in KINDS else "info"))
+            self._send_json(200, {"announced": True})
+            return
+        event = self.app.push(say, show, bool(body.get("follow_up")))
         self._send_json(200, {"id": event.id})
+
+    def _audio_stream(self) -> None:
+        """The Mac app's audio channel (Q-APP6; see ``voice/stream.py``): this Mac only, with the token."""
+        if self.remote:
+            raise _HttpError(403, "The audio stream is for the Mac app on this Mac.")
+        self._origin(required=False)
+        if not _same(self.headers.get("X-Assistant-Token") or "", self.app.token):
+            raise _HttpError(401, "The token doesn't match the running voice server.")
+        if not self.app.speech_ready or not callable(getattr(self.app.transcriber, "listen", None)):
+            raise _HttpError(503, "Speech recognition isn't set up on the Mac; run `assistant doctor`.")
+        try:
+            socket = wsproto.upgrade(self)
+        except wsproto.WebSocketError as exc:
+            raise _HttpError(400, str(exc)) from None
+        AudioSession(self.app, socket).run()
+
+    def _app_call(self) -> None:
+        """The Mac app's own API (``voice/appapi.py``): this Mac only, with the token."""
+        from .appapi import AppApiError
+
+        if self.remote:
+            raise _HttpError(403, "This part of the API is for the Qwen app on the Mac.")
+        self._origin(required=False)
+        if not _same(self.headers.get("X-Assistant-Token") or "", self.app.token):
+            raise _HttpError(401, "The token doesn't match the running voice server.")
+        api = self.app.app_api
+        if api is None:
+            raise _HttpError(404, "The app's API isn't running in this voice server.")
+        kind = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if self.command == "POST" and kind.startswith("audio/"):
+            body: dict[str, Any] = {"audio": self._read(APP_UPLOAD_LIMIT), "type": kind}
+        else:
+            body = self._json() if self.command == "POST" else {}
+        query = {key: values[0] for key, values in parse_qs(urlsplit(self.path).query).items()}
+        try:
+            value = api.call(self.command, self.route, body, query)
+        except AppApiError as exc:
+            raise _HttpError(exc.status, str(exc)) from None
+        self._send_json(200, value)
+
+    def _heard(self) -> None:
+        """A window says what it did with an announcement: ``spoken`` (for ``seconds``), ``pending``, or ``ack``."""
+        self._api(post=True)
+        body = self._json()
+        state = str(body.get("state") or "")
+        if state not in ("pending", "spoken", "ack"):
+            raise _HttpError(400, "Say spoken, pending, or ack.")
+        try:
+            event, seconds = int(body.get("id") or 0), float(body.get("seconds") or 0.0)
+        except (TypeError, ValueError):
+            raise _HttpError(400, "Send the event's id, and seconds as a number.") from None
+        known = self.app.announcer.heard(event, state, seconds) if self.app.announcer is not None else False
+        self._send_json(200, {"known": known})
+
+    def _approvals(self) -> None:
+        self._api(post=False)
+        try:
+            waiting = list(self.app.conversation.pending())
+        except Exception:
+            log.exception("Listing what waits for approval failed")
+            waiting = []
+        self._send_json(200, {"approvals": waiting})
+
+    def _decide(self) -> None:
+        """Approve or decline one waiting thing: the owner's tap in the window, never a link by itself."""
+        device = self._api(post=True)
+        body = self._json()
+        target, answer = " ".join(str(body.get("target") or "").split()).lower(), str(body.get("answer") or "")
+        if answer not in ("approve", "decline") or not _TARGET.fullmatch(target):
+            raise _HttpError(400, "Send a target such as \"3\" or \"task 5\", and approve or decline.")
+        try:
+            with source(f"device:{device.name}" if device else "voice"):
+                reply = self.app.conversation.decide(target, answer == "approve")
+        except Exception:
+            log.exception("Deciding %s failed", target)
+            reply = Reply("Sorry, something went wrong on the Mac.", "The details are in the assistant's log.")
+        self._send_json(200, {"replies": [{"say": reply.say, "show": reply.show, "follow_up": False}],
+                              "state": self.app.state()})
+
+    def _lifecycle(self) -> None:
+        self._api(post=False)
+        self._send_json(200, self._the_lifecycle().snapshot())
+
+    def _lifecycle_act(self) -> None:
+        """Wake, doze, or sleep: from the window or app (with an Origin), or from Terminal (token only)."""
+        self._origin(required=False)
+        if not _same(self.headers.get("X-Assistant-Token") or "", self.app.token):
+            raise _HttpError(401, "The token doesn't match the running voice server.")
+        device = self._paired_device()
+        lifecycle = self._the_lifecycle()
+        body = self._json()
+        action = str(body.get("action") or "")
+        who = f"device:{device.name}" if device else "the Mac"
+        if action == "wake":
+            lifecycle.wake(who)
+            if body.get("listen"):
+                self.app.push(LISTENING, follow_up=True, where="mac")
+        elif action in ("doze", "sleep"):
+            lifecycle.sleep(who, full=action == "sleep")
+        else:
+            raise _HttpError(400, "Say wake, doze, or sleep.")
+        self._send_json(200, lifecycle.snapshot())
+
+    def _lifecycle_need(self) -> None:
+        """Another program on the Mac needs a model: start it, keep it for ten minutes, answer once it's ready."""
+        if self.remote:
+            raise _HttpError(403, "Only programs on the Mac itself can ask for a model.")
+        self._origin(required=False)
+        if not _same(self.headers.get("X-Assistant-Token") or "", self.app.token):
+            raise _HttpError(401, "The token doesn't match the running voice server.")
+        lifecycle = self._the_lifecycle()
+        name = str(self._json().get("resource") or "local")
+        if name not in ("local", "planner", "speech", "voice"):
+            raise _HttpError(400, "Ask for local, planner, speech, or voice.")
+        try:
+            lifecycle.lease(name, NEED_SECONDS)
+        except ResourceError as exc:
+            raise _HttpError(503, str(exc)) from None
+        self._send_json(200, {"ready": True})
+
+    def _the_lifecycle(self) -> Lifecycle:
+        if self.app.lifecycle is None:
+            raise _HttpError(404, "The lifecycle is off (lifecycle.enabled: false in assistant.yaml).")
+        return self.app.lifecycle
 
     def _artifact(self) -> None:
         self._paired_device()
         name = unquote(self.route[len("/artifacts/") :])
+        if name.endswith(".png"):
+            try:
+                self._send(200, self.app.artifacts.image(name), "image/png")
+            except ArtifactNotFound:
+                raise _HttpError(404, "There's no picture by that name.") from None
+            return
         try:
             markdown = self.app.artifacts.load(name)
         except ArtifactNotFound:
@@ -728,9 +1051,6 @@ _ROUTES: dict[tuple[str, str], Callable[[_Handler], None]] = {
     ("GET", "/wake-worklet.js"): lambda handler: handler._file("wake-worklet.js", "text/javascript; charset=utf-8",
                                                                 public=False),
     ("POST", "/pair"): _Handler._pair,
-    ("GET", "/duplex-worklet.js"): lambda handler: handler._file("duplex-worklet.js", "text/javascript; charset=utf-8",
-                                                                  public=False),
-    ("GET", "/api/duplex"): _Handler._duplex,
     ("GET", "/api/events"): _Handler._events,
     ("GET", "/api/state"): _Handler._state,
     ("POST", "/api/say"): _Handler._say,
@@ -739,5 +1059,11 @@ _ROUTES: dict[tuple[str, str], Callable[[_Handler], None]] = {
     ("POST", "/api/wake"): _Handler._wake,
     ("POST", "/api/ask"): _Handler._ask,
     ("POST", "/api/push"): _Handler._push,
+    ("POST", "/api/heard"): _Handler._heard,
+    ("GET", "/api/stream"): _Handler._audio_stream,
+    ("GET", "/api/approvals"): _Handler._approvals,
+    ("POST", "/api/decide"): _Handler._decide,
+    ("GET", "/api/lifecycle"): _Handler._lifecycle,
+    ("POST", "/api/lifecycle"): _Handler._lifecycle_act,
+    ("POST", "/api/lifecycle/need"): _Handler._lifecycle_need,
 }
-

@@ -137,10 +137,10 @@ class ErrorTests(unittest.TestCase):
         self.assertEqual(self.sleeps, [60.0])
 
     def test_server_errors_back_off_exponentially_and_stop_after_four_attempts(self) -> None:
-        with StandIn((500, {}, {"error": {"message": "server error"}}), (502, {}, "bad gateway"), (503, {}, {}),
-                     (504, {}, {"error": {"message": "upstream timeout"}})) as server:
-            with self.assertRaises(LLMError) as caught:
-                self.backend(server.url).complete(SOL, _request())
+        with (StandIn((500, {}, {"error": {"message": "server error"}}), (502, {}, "bad gateway"), (503, {}, {}),
+                      (504, {}, {"error": {"message": "upstream timeout"}})) as server,
+              self.assertRaises(LLMError) as caught):
+            self.backend(server.url).complete(SOL, _request())
         self.assertEqual((self.sleeps, len(server.requests)), ([1.0, 2.0, 4.0], 4))
         self.assertIn("504", str(caught.exception))
 

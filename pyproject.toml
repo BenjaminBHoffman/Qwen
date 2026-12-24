@@ -24,6 +24,7 @@ speech = ["parakeet-mlx>=0.4", "faster-whisper>=1.0", "mlx-audio>=0.2", "openwak
 learning = ["hindsight-client>=0.4"]
 claude = ["anthropic>=0.60"]
 research = ["local-deep-research>=0.4"]
+wakeword = ["onnx>=1.15", "sounddevice>=0.4"]
 
 [project.scripts]
 assistant = "assistant.cli:main_entry"
@@ -47,7 +48,7 @@ markers = ["browser: drives real Chromium with fake media devices (NFR-9.2)"]
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-src = ["src", "tests"]
+src = ["src", "tests", "examples/notes-plugin/src"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]

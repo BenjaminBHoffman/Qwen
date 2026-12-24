@@ -17,6 +17,9 @@ Guarantees:
 - Decision models (``kev/``) never generate text; they're skipped here and used through ``decisions.py``.
 - Every call is timed by telemetry with the usage its backend reports.
 - Errors that aren't ``LLMError`` (programming errors) are never swallowed by the fallback.
+- ``stream`` (the conversation, Q-CONV1) yields a reply as it's written, with tool calls, from the first model whose
+  backend can stream; a model hands over only before it has yielded anything, since words already said can't be
+  taken back. Closing the stream closes the model's connection, which stops its generation.
 
 Security assumptions: this module moves text to and from models and never acts on what comes back. Callers scrub
 secrets, mark untrusted text as data, and validate results against fixed registries.
@@ -24,16 +27,18 @@ secrets, mark untrusted text as data, and validate results against fixed registr
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import os
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from typing import Any, Literal, Protocol, TypeVar
 
 from . import net
+from .lifecycle import ResourceError
 from .modelref import ModelRef, ModelSetting, candidates
 from .telemetry import Call, Telemetry, Usage
 
@@ -86,6 +91,58 @@ class Completion:
     usage: Usage | None = None
 
 
+@dataclass(frozen=True)
+class Tool:
+    """A tool the model may call in a conversation: a name, what it does, and its arguments' JSON Schema."""
+
+    name: str
+    description: str
+    parameters: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """One call the model made: ``arguments`` is the JSON text it wrote, parsed by whoever runs the tool."""
+
+    id: str
+    name: str
+    arguments: str = ""
+
+    def parsed(self) -> dict[str, Any]:
+        """The arguments as an object; ``{}`` when they aren't one."""
+        return parse_json_object(self.arguments) or {}
+
+
+@dataclass(frozen=True)
+class Turn:
+    """A message in a conversation with tools: the owner's, the model's (with any calls), or a tool's result."""
+
+    role: Literal["user", "assistant", "tool"]
+    content: str = ""
+    calls: tuple[ToolCall, ...] = ()
+    call_id: str = ""
+
+
+@dataclass(frozen=True)
+class ChatRequest:
+    system: str
+    turns: tuple[Turn, ...]
+    tools: tuple[Tool, ...] = ()
+    max_output_tokens: int = 400
+    timeout: float = 60.0
+
+
+@dataclass(frozen=True)
+class Delta:
+    """A piece of a streamed reply: ``text`` as it's written; the last piece has the step's ``calls`` (complete),
+    why it stopped (``finish``: stop, tool_calls, or length), and the usage."""
+
+    text: str = ""
+    calls: tuple[ToolCall, ...] = ()
+    finish: str = ""
+    usage: Usage | None = None
+
+
 class Backend(Protocol):
     """One provider. ``sees_schema`` says whether the model itself is shown a structured step's schema."""
 
@@ -98,6 +155,10 @@ class LLM:
     def __init__(self, backends: Mapping[str, Backend], *, telemetry: Telemetry | None = None) -> None:
         self._backends = dict(backends)
         self._telemetry = telemetry
+
+    def backend(self, name: str) -> Backend | None:
+        """The backend for a provider (the voice server hooks the local model's to the lifecycle)."""
+        return self._backends.get(name)
 
     def text(
         self,
@@ -170,6 +231,40 @@ class LLM:
                 return None
 
         return self._run(models, request, step, accept)
+
+    def stream(self, models: ModelSetting, *, system: str, turns: Sequence[Turn], tools: Sequence[Tool] = (),
+               step: str, max_output_tokens: int = 400, timeout: float = 60.0) -> Iterator[Delta]:
+        """A reply as it's written, from the first model in ``models`` whose backend streams (see the module).
+
+        Raises ``LLMError`` when none could start; an error after the first piece ends the stream with it.
+        """
+        request = ChatRequest(system, tuple(turns), tuple(tools), max_output_tokens, timeout)
+        refs = [ModelRef.parse(model) for model in candidates(models) if not ModelRef.parse(model).is_decision_model]
+        last_error: LLMError = LLMError(f"No model for the {step} step can stream a conversation.")
+        for index, ref in enumerate(refs):
+            following = str(refs[index + 1]) if index + 1 < len(refs) else None
+            backend = self._backends.get(ref.provider)
+            if backend is None or not callable(getattr(backend, "stream", None)):
+                _hand_over(step, ref, "it can't stream a conversation", following)
+                continue
+            with self._timed(step, str(ref)) as call:
+                pieces = backend.stream(ref, request)
+                try:
+                    first = next(pieces, None)
+                except LLMError as exc:
+                    pieces.close()
+                    last_error = exc
+                    _hand_over(step, ref, str(exc), following)
+                    continue
+                try:
+                    for piece in itertools.chain([first] if first is not None else [], pieces):
+                        if piece.usage is not None and call is not None:
+                            call.usage = piece.usage
+                        yield piece
+                finally:
+                    pieces.close()
+            return
+        raise last_error
 
     def _run(self, models: ModelSetting, request: Request, step: str, accept: Callable[[str], T | None]) -> T | None:
         refs = [ModelRef.parse(model) for model in candidates(models)]
@@ -344,12 +439,88 @@ class LocalBackend:
         self._env_var = env_var
         self._default_url = default_url
         self._label = label
+        self.ensure: Callable[[], AbstractContextManager[Any]] | None = None
+        self.extra: dict[str, Any] = {}
 
     @property
     def base_url(self) -> str:
         return (self._base_url or os.environ.get(self._env_var) or self._default_url).rstrip("/")
 
     def complete(self, ref: ModelRef, request: Request) -> Completion:
+        """One call, with the model held for it when the lifecycle runs the server (``ensure``; decision 131)."""
+        try:
+            with self.ensure() if self.ensure is not None else nullcontext():
+                return self._complete(ref, request)
+        except ResourceError as exc:
+            raise ModelUnavailable(f"The {self._label} isn't available: {exc}") from None
+
+    def stream(self, ref: ModelRef, request: ChatRequest) -> Iterator[Delta]:
+        """A conversation turn as llama-server writes it (server-sent events), with the model held throughout.
+
+        Interface (llama.cpp's server, with ``--jinja``): ``tools`` in the OpenAI shape; each event's
+        ``choices[0].delta`` has ``content`` pieces and ``tool_calls`` pieces by ``index`` (the ``id`` and name
+        first, then the ``arguments`` text in parts); the last has ``finish_reason``; ``data: [DONE]`` ends it.
+        """
+        base = self.base_url
+        body: dict[str, Any] = {
+            "model": ref.model,
+            "messages": [{"role": "system", "content": request.system}, *(_wire(turn) for turn in request.turns)],
+            "max_tokens": request.max_output_tokens,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            **self.extra,
+        }
+        if request.tools:
+            body["tools"] = [{"type": "function", "function": {"name": tool.name, "description": tool.description,
+                                                               "parameters": dict(tool.parameters)}}
+                             for tool in request.tools]
+        try:
+            with self.ensure() if self.ensure is not None else nullcontext():
+                yield from self._events(base, body, request.timeout)
+        except ResourceError as exc:
+            raise ModelUnavailable(f"The {self._label} isn't available: {exc}") from None
+
+    def _events(self, base: str, body: dict[str, Any], timeout: float) -> Iterator[Delta]:
+        lines = net.stream_lines("POST", f"{base}/chat/completions", timeout=timeout,
+                                 body=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"})
+        calls: dict[int, dict[str, str]] = {}
+        finish, usage = "", None
+        try:
+            for line in lines:
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(payload)
+                except ValueError:
+                    continue
+                usage = _usage(chunk.get("usage")) or usage
+                for choice in chunk.get("choices") or []:
+                    delta = choice.get("delta") or {}
+                    for piece in delta.get("tool_calls") or []:
+                        call = calls.setdefault(int(piece.get("index") or 0), {"id": "", "name": "", "arguments": ""})
+                        function = piece.get("function") or {}
+                        call["id"] = piece.get("id") or call["id"]
+                        call["name"] += function.get("name") or ""
+                        call["arguments"] += function.get("arguments") or ""
+                    if isinstance(delta.get("content"), str) and delta["content"]:
+                        yield Delta(text=delta["content"])
+                    finish = choice.get("finish_reason") or finish
+        except net.StreamRefused as exc:
+            if exc.status == 503:
+                raise ModelUnavailable(f"The {self._label} at {base} is still loading its model.") from None
+            raise LLMError(f"The {self._label} at {base} returned {exc.status}.") from None
+        except net.NetError as exc:
+            raise ModelUnavailable(f"The {self._label} at {base} isn't answering ({exc}).") from exc
+        finally:
+            lines.close()
+        made = tuple(ToolCall(call["id"] or f"call_{index}", call["name"], call["arguments"])
+                     for index, call in sorted(calls.items()) if call["name"])
+        yield Delta(calls=made, finish=finish or ("tool_calls" if made else "stop"), usage=usage)
+
+    def _complete(self, ref: ModelRef, request: Request) -> Completion:
         base = self.base_url
         if request.web_search:
             log.warning("'%s' can't search the web; the %s answers from the prompt alone.", ref, self._label)
@@ -360,6 +531,7 @@ class LocalBackend:
                 *({"role": message.role, "content": message.content} for message in request.messages),
             ],
             "max_tokens": request.max_output_tokens,
+            **self.extra,
         }
         if request.json_schema is not None:
             body["response_format"] = {
@@ -382,13 +554,25 @@ class LocalBackend:
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise LLMError(f"The {self._label} at {base} sent a reply in a shape this assistant can't read.") from exc
         content = message.get("content") if isinstance(message, dict) else None
-        raw = data.get("usage") if isinstance(data, dict) else None
-        usage = None
-        if isinstance(raw, dict):
-            details = raw.get("prompt_tokens_details") or {}
-            usage = Usage(
-                int(raw.get("prompt_tokens") or 0),
-                int(raw.get("completion_tokens") or 0),
-                int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0,
-            )
+        usage = _usage(data.get("usage") if isinstance(data, dict) else None)
         return Completion(content if isinstance(content, str) else "", usage)
+
+
+def _usage(raw: Any) -> Usage | None:
+    if not isinstance(raw, dict):
+        return None
+    details = raw.get("prompt_tokens_details") or {}
+    return Usage(int(raw.get("prompt_tokens") or 0), int(raw.get("completion_tokens") or 0),
+                 int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0)
+
+
+def _wire(turn: Turn) -> dict[str, Any]:
+    """A turn as an OpenAI-compatible chat message."""
+    if turn.role == "tool":
+        return {"role": "tool", "tool_call_id": turn.call_id, "content": turn.content}
+    message: dict[str, Any] = {"role": turn.role, "content": turn.content}
+    if turn.calls:
+        message["tool_calls"] = [{"id": call.id, "type": "function",
+                                  "function": {"name": call.name, "arguments": call.arguments or "{}"}}
+                                 for call in turn.calls]
+    return message

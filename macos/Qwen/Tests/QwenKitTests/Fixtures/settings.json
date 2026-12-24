@@ -1,0 +1,200 @@
+{
+  "home": "/Users/you/assistant-home",
+  "rules": [
+    {
+      "position": 0,
+      "text": "Check with you before texting anyone but Mom"
+    }
+  ],
+  "settings": [
+    {
+      "choices": [
+        "off",
+        "qwen_wake_up",
+        "hey_jarvis"
+      ],
+      "group": "Waking",
+      "help": "qwen_wake_up once it's trained (assistant wakeword train).",
+      "high": null,
+      "key": "voice.wake_word",
+      "kind": "choice",
+      "label": "Wake phrase",
+      "low": null,
+      "step": null,
+      "value": "off"
+    },
+    {
+      "choices": [],
+      "group": "Waking",
+      "help": "Lower hears the phrase more easily, and wakes by mistake more often.",
+      "high": 0.95,
+      "key": "voice.wake_threshold",
+      "kind": "number",
+      "label": "Wake threshold",
+      "low": 0.05,
+      "step": 0.05,
+      "value": 0.5
+    },
+    {
+      "choices": [],
+      "group": "Sleeping",
+      "help": "",
+      "high": 60,
+      "key": "lifecycle.doze_after_minutes",
+      "kind": "number",
+      "label": "Doze after (minutes)",
+      "low": 0.5,
+      "step": 0.5,
+      "value": 2
+    },
+    {
+      "choices": [],
+      "group": "Sleeping",
+      "help": "",
+      "high": 720,
+      "key": "lifecycle.sleep_after_minutes",
+      "kind": "number",
+      "label": "Then sleep after (minutes)",
+      "low": 1,
+      "step": 1,
+      "value": 30
+    },
+    {
+      "choices": [
+        "wait",
+        "allow"
+      ],
+      "group": "Sleeping",
+      "help": "",
+      "high": null,
+      "key": "lifecycle.on_battery",
+      "kind": "choice",
+      "label": "Background work on battery",
+      "low": null,
+      "step": null,
+      "value": "wait"
+    },
+    {
+      "choices": [],
+      "group": "Announcements",
+      "help": "",
+      "high": 300,
+      "key": "announce.listen_seconds",
+      "kind": "number",
+      "label": "Wait for an answer (seconds)",
+      "low": 0,
+      "step": 5,
+      "value": 20
+    },
+    {
+      "choices": [],
+      "group": "Announcements",
+      "help": "Two 24-hour times, such as 22:00-07:00; empty for none.",
+      "high": null,
+      "key": "announce.quiet_hours",
+      "kind": "text",
+      "label": "Quiet hours",
+      "low": null,
+      "step": null,
+      "value": ""
+    },
+    {
+      "choices": [],
+      "group": "Announcements",
+      "help": "Reading the Focus needs Full Disk Access for the Qwen app.",
+      "high": null,
+      "key": "announce.focus",
+      "kind": "bool",
+      "label": "The Mac's Focus counts as quiet hours",
+      "low": null,
+      "step": null,
+      "value": true
+    },
+    {
+      "choices": [],
+      "group": "Models",
+      "help": "Tried in order.",
+      "high": null,
+      "key": "brain.model",
+      "kind": "list",
+      "label": "Conversation models",
+      "low": null,
+      "step": null,
+      "value": "local/qwen4"
+    },
+    {
+      "choices": [],
+      "group": "Models",
+      "help": "",
+      "high": 30,
+      "key": "brain.lookup_seconds",
+      "kind": "number",
+      "label": "Lookup budget (seconds)",
+      "low": 1,
+      "step": 1,
+      "value": 5
+    },
+    {
+      "choices": [],
+      "group": "Models",
+      "help": "Tried in order.",
+      "high": null,
+      "key": "planner.model",
+      "kind": "list",
+      "label": "Planning models",
+      "low": null,
+      "step": null,
+      "value": [
+        "local/qwen4"
+      ]
+    },
+    {
+      "choices": [],
+      "group": "The gatekeeper",
+      "help": "Kinds such as message.send, email.send, calendar.add, web.submit.",
+      "high": null,
+      "key": "gate.ask",
+      "kind": "list",
+      "label": "Always ask before",
+      "low": null,
+      "step": null,
+      "value": []
+    },
+    {
+      "choices": [],
+      "group": "The gatekeeper",
+      "help": "",
+      "high": 1,
+      "key": "gate.confidence",
+      "kind": "number",
+      "label": "Ask when less sure than",
+      "low": 0,
+      "step": 0.05,
+      "value": 0.7
+    },
+    {
+      "choices": [],
+      "group": "The gatekeeper",
+      "help": "",
+      "high": 60,
+      "key": "gate.message_wait_seconds",
+      "kind": "number",
+      "label": "Wait before sending a message (seconds)",
+      "low": 0,
+      "step": 1,
+      "value": 10
+    },
+    {
+      "choices": [],
+      "group": "The gatekeeper",
+      "help": "",
+      "high": 240,
+      "key": "gate.approval_minutes",
+      "kind": "number",
+      "label": "Wait for an approval (minutes)",
+      "low": 1,
+      "step": 1,
+      "value": 15
+    }
+  ]
+}

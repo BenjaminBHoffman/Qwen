@@ -15,9 +15,8 @@
 <body data-state="idle">
 <main class="window">
   <header class="bar">
-    <h1 class="name">{{title}}</h1>
+    <h1 class="name">{{title}} <span class="lifestate" id="lifestate" hidden></span></h1>
     <label class="handsfree"><input type="checkbox" id="handsfree"> <span>Hands-free</span></label>
-    <label class="handsfree" id="converselabel" hidden><input type="checkbox" id="converse"> <span>Converse</span></label>
   </header>
   <ol class="transcript" id="transcript" aria-live="polite"></ol>
   <section class="controls" aria-label="Talk or type">

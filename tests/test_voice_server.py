@@ -5,14 +5,20 @@ from __future__ import annotations
 import http.client
 import json
 import re
+import socket
 import stat
+import threading
+import time
 import unittest
 from dataclasses import replace
 from typing import Any
 from urllib.parse import urlencode
 
+from assistant.core.announce import Announcement, Announcer
 from assistant.core.artifacts import Artifacts
+from assistant.core.plugin import Reply
 from assistant.core.remote import Devices
+from assistant.voice.assistant import Sentence
 from assistant.voice.server import CSP, VoiceServer, VoiceSettings, render_markdown
 from tests.helpers import TempDirTestCase
 from tests.voice_fakes import FakeConversation, FakeSpeaker, FakeTranscriber, FakeWake
@@ -102,14 +108,9 @@ class HostAndHeaderTests(ServerTestCase):
     def test_the_local_window_carries_the_token_strict_headers_and_no_inline_code(self) -> None:
         status, headers, body = self.call("GET", "/")
         self.assertEqual(status, 200)
-        own = f"127.0.0.1:{self.server.port}"
         self.assertEqual((headers["content-security-policy"], headers["x-content-type-options"],
-                          headers["cache-control"]),
-                         (f"{CSP}; connect-src 'self' ws://{own} wss://{own}", "nosniff", "no-store"))
+                          headers["cache-control"]), (CSP, "nosniff", "no-store"))
         self.assertNotIn("unsafe-inline", CSP)
-        from assistant.voice.server import _csp
-
-        self.assertEqual(_csp("evil.example/ws:"), CSP, "an unusual Host adds nothing to the policy")
         page = body.decode()
         found = re.search(r'<script type="application/json" id="config">(.*?)</script>', page, re.S)
         assert found is not None
@@ -145,7 +146,7 @@ class ApiTests(ServerTestCase):
         self.assertEqual(status, 200)
         self.assertEqual(result["replies"], [{"say": "You said find data jobs.", "show": "**find data jobs**",
                                               "follow_up": False}])
-        self.assertEqual(set(result["state"]), {"busy", "confirming", "answering", "speech", "tts", "wake"})
+        self.assertEqual(set(result["state"]), {"busy", "confirming", "answering", "speech", "tts", "wake", "speaking"})
         self.assertEqual(self.conversation.calls, [("find data jobs", False, "voice")])
 
     def test_recordings_are_transcribed_then_handled_as_spoken(self) -> None:
@@ -339,3 +340,140 @@ class TranscriptionFailureTests(ServerTestCase):
                 message = json.loads(body)["error"]
                 self.assertIn(expected, message)
                 self.assertTrue(message.startswith("Speech recognition failed on that recording"))
+
+
+class AnnouncementApiTests(ServerTestCase):
+    """The window's side of announcements (Q-NOTE1 to Q-NOTE3)."""
+
+    def attach(self) -> tuple[Announcer, list[str]]:
+        sent: list[str] = []
+
+        def notify(title: str, message: str, **_options: Any) -> list[str]:
+            sent.append(message)
+            return []
+
+        announcer = Announcer(push=lambda say, show, **more: self.server.push(say, show, **more).id, notify=notify,
+                              listen_seconds=20)
+        self.server.announcer = announcer
+        return announcer, sent
+
+    def test_a_window_reports_what_it_did_with_an_announcement(self) -> None:
+        announcer, _sent = self.attach()
+        announcer.announce(Announcement("I need your approval: text Sam.", kind="approval", target="3"))
+        [event] = json.loads(self.local("GET", "/api/events?after=0")[2])["events"]
+        self.assertEqual({key: event[key] for key in ("kind", "speak", "target", "listen")},
+                         {"kind": "approval", "speak": True, "target": "3", "listen": 20})
+        status, _headers, body = self.local("POST", "/api/heard", {"id": event["id"], "state": "spoken",
+                                                                   "seconds": 1.5})
+        self.assertEqual((status, json.loads(body)), (200, {"known": True}))
+        self.assertEqual(self.local("POST", "/api/heard", {"id": event["id"], "state": "sung"})[0], 400)
+        self.assertEqual(self.local("POST", "/api/heard", {"id": "x", "state": "ack"})[0], 400)
+        self.assertEqual(json.loads(self.local("POST", "/api/heard", {"id": 99, "state": "ack"})[2]), {"known": False})
+        origin = {"Origin": f"http://127.0.0.1:{self.server.port}", **JSON}
+        self.assertEqual(self.call("POST", "/api/heard", headers=origin, body={"id": 1, "state": "ack"})[0], 401)
+        self.assertEqual(self.remote("POST", "/api/heard", body={"id": 1, "state": "ack"}, headers=JSON)[0], 401)
+        key = self.pair()
+        self.assertEqual(self.remote("POST", "/api/heard", key=key, body={"id": event["id"], "state": "ack"},
+                                     headers=JSON)[0], 200, "the phone's window reports too")
+        self.assertEqual(announcer.waiting(), 0)
+
+    def test_a_request_answers_what_was_just_said(self) -> None:
+        announcer, sent = self.attach()
+        announcer.announce(Announcement("Rain at 4.", kind="done"))
+        announcer.heard(1, "spoken", 1.0)
+        self.local("POST", "/api/say", {"text": "thanks"})
+        announcer.tick()
+        self.assertEqual((announcer.waiting(), sent), (0, []))
+
+    def test_the_approval_card_lists_and_decides_apart_from_the_conversation(self) -> None:
+        self.conversation.waiting = [{"target": "3", "summary": "text Sam", "why": "Sam isn't in your contacts"}]
+        status, _headers, body = self.local("GET", "/api/approvals")
+        self.assertEqual((status, json.loads(body)["approvals"]), (200, self.conversation.waiting))
+        body = json.loads(self.local("POST", "/api/decide", {"target": "3", "answer": "approve"})[2])
+        self.assertEqual(body["replies"][0]["say"], "Approved: 3.")
+        self.assertEqual(self.conversation.decided, [("3", True, "voice")])
+        self.assertEqual(self.conversation.calls, [], "never through the conversation's routing")
+        for bad in ({"target": "3; drop", "answer": "approve"}, {"target": "3", "answer": "yes"},
+                    {"target": "", "answer": "approve"}, {"target": "task", "answer": "decline"}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.local("POST", "/api/decide", bad)[0], 400)
+        self.assertEqual(self.remote("GET", "/api/approvals")[0], 401)
+        self.assertEqual(self.remote("POST", "/api/decide", body={"target": "3", "answer": "approve"},
+                                     headers=JSON)[0], 401)
+        key = self.pair()
+        self.remote("POST", "/api/decide", key=key, body={"target": "Task 5", "answer": "decline"}, headers=JSON)
+        self.assertEqual(self.conversation.decided[-1], ("task 5", False, "device:iPhone"))
+
+    def test_another_programs_push_is_an_announcement(self) -> None:
+        announcer, _sent = self.attach()
+        status = self.call("POST", "/api/push", headers={"X-Assistant-Token": self.server.token, **JSON},
+                           body={"say": "Good morning.", "kind": "bogus"})[0]
+        self.assertEqual(status, 200)
+        [event] = self.server.events.after(0)
+        self.assertEqual((event.say, event.kind, event.speak, announcer.waiting()), ("Good morning.", "info", True, 1))
+
+
+def events(body: bytes) -> list[dict[str, Any]]:
+    """The server-sent events in a streamed answer, in order."""
+    return [json.loads(block[5:]) for block in body.decode().split("\n\n") if block.startswith("data:")]
+
+
+class StreamingTests(ServerTestCase):
+    """Answers as they're ready (Q-CONV1), and turns that stop (Q-CONV6)."""
+
+    def test_an_answer_streams_as_events_when_asked_and_as_json_otherwise(self) -> None:
+        self.conversation.streamed["tell me"] = [Sentence("First."), Sentence("Second."), Reply("", "the detail")]
+        status, headers, body = self.local("POST", "/api/say", {"text": "tell me"}, Accept="text/event-stream")
+        self.assertEqual((status, headers["content-type"]), (200, "text/event-stream; charset=utf-8"))
+        found = events(body)
+        self.assertEqual(found[:3], [{"type": "say", "text": "First."}, {"type": "say", "text": "Second."},
+                                     {"type": "reply", "say": "", "show": "the detail", "follow_up": False}])
+        self.assertEqual((found[3]["type"], set(found[3]["timing"]), found[3]["state"]["speech"]),
+                         ("done", {"first_ms", "total_ms"}, True))
+        status, headers, body = self.local("POST", "/api/say", {"text": "hello"})
+        self.assertEqual((headers["content-type"], json.loads(body)["replies"][0]["say"]),
+                         ("application/json", "You said hello."))
+
+    def test_a_recording_streams_with_what_was_heard_first(self) -> None:
+        self.transcriber.text = "what's the weather"
+        self.conversation.streamed["what's the weather"] = [Sentence("It's 41 degrees.")]
+        status, _headers, body = self.local("POST", "/api/audio", b"RIFF....",
+                                            **{"Content-Type": "audio/wav", "Accept": "text/event-stream"})
+        found = events(body)
+        self.assertEqual((status, found[0], found[1]), (200, {"type": "heard", "text": "what's the weather"},
+                                                        {"type": "say", "text": "It's 41 degrees."}))
+        self.assertIn("recognized_ms", found[-1]["timing"])
+
+    def test_a_new_request_from_the_same_device_stops_its_turn_still_in_flight(self) -> None:
+        self.conversation.streamed["count slowly"] = [Sentence("One."), 5.0, Sentence("Never said.")]
+        answered: list[bytes] = []
+        first = threading.Thread(target=lambda: answered.append(self.local(
+            "POST", "/api/say", {"text": "count slowly"}, Accept="text/event-stream")[2]))
+        first.start()
+        deadline = time.monotonic() + 5
+        while not self.conversation.cancels and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.local("POST", "/api/say", {"text": "stop that"}, Accept="text/event-stream")
+        first.join(5)
+        self.assertEqual(self.conversation.stopped, ["count slowly"])
+        self.assertEqual([event.get("text") for event in events(answered[0]) if event["type"] == "say"], ["One."])
+
+    def test_a_window_that_hangs_up_stops_the_turn(self) -> None:
+        self.conversation.streamed["read it all"] = [Sentence("One."), *([0.2, Sentence("More.")] * 20)]
+        body = json.dumps({"text": "read it all"}).encode()
+        with socket.create_connection(("127.0.0.1", self.server.port), timeout=5) as connection:
+            connection.sendall(
+                f"POST /api/say HTTP/1.1\r\nHost: 127.0.0.1:{self.server.port}\r\nOrigin: http://127.0.0.1:"
+                f"{self.server.port}\r\nX-Assistant-Token: {self.server.token}\r\nContent-Type: application/json\r\n"
+                f"Accept: text/event-stream\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+            received = b""
+            while b"One." not in received and len(received) < 65536:
+                received += connection.recv(4096)
+            self.assertIn(b"One.", received)
+        hung_up = time.monotonic()
+        deadline = hung_up + 3
+        while not self.conversation.ended and time.monotonic() < deadline:
+            time.sleep(0.02)
+        [(text, ended)] = self.conversation.ended
+        self.assertEqual(text, "read it all")
+        self.assertLess(ended - hung_up, 1.5, "the turn stopped at its next piece, not after twenty")

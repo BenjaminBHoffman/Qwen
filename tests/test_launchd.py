@@ -6,7 +6,8 @@ import plistlib
 import unittest
 from pathlib import Path
 
-from assistant.core.launchd import SLEEP_IDLE_SECONDS, LaunchdError, Programs, agents, check_plist, write_agents
+from assistant.core.launchd import LaunchdError, Programs, agents, app_agent_note, check_plist, write_agents
+from assistant.core.localmodel import SLEEP_IDLE_SECONDS
 from tests.helpers import TempDirTestCase
 
 HOME = Path("/Users/owner/assistant-home")
@@ -15,22 +16,18 @@ PROGRAMS = Programs(HOME, Path("/Users/owner/assistant/.venv/bin/assistant"), Pa
 
 
 class AgentTests(unittest.TestCase):
-    def test_the_five_services_from_the_spec(self) -> None:
+    def test_the_services_that_start_at_login(self) -> None:
         found = agents(PROGRAMS, learning=True)
-        self.assertEqual(sorted(found), ["com.assistant.brief", "com.assistant.hindsight", "com.assistant.jobs",
-                                         "com.assistant.llama", "com.assistant.voice"])
-        for label in ("com.assistant.llama", "com.assistant.voice", "com.assistant.hindsight"):
+        self.assertEqual(sorted(found), ["com.assistant.hindsight", "com.assistant.voice"],
+                         "the job runs and the brief are Qwen's own schedules now")
+        for label in ("com.assistant.voice", "com.assistant.hindsight"):
             with self.subTest(label=label):
                 self.assertIs(found[label]["KeepAlive"], True)
                 self.assertIs(found[label]["RunAtLoad"], True)
-        self.assertEqual(found["com.assistant.jobs"]["StartCalendarInterval"],
-                         [{"Hour": 10, "Minute": 0}, {"Hour": 14, "Minute": 0}, {"Hour": 18, "Minute": 0}])
-        self.assertEqual(found["com.assistant.brief"]["StartCalendarInterval"], [{"Hour": 8, "Minute": 30}])
         self.assertEqual(found["com.assistant.voice"]["ProgramArguments"][1:], ["voice", "--serve"])
-        self.assertEqual(found["com.assistant.jobs"]["ProgramArguments"][1:], ["jobs", "run", "--limit", "10"])
 
     def test_every_server_listens_only_on_loopback(self) -> None:
-        found = agents(PROGRAMS, learning=True)
+        found = agents(PROGRAMS, learning=True, local_model="external")
         llama = found["com.assistant.llama"]["ProgramArguments"]
         self.assertEqual(llama[llama.index("--host") + 1], "127.0.0.1")
         for flag in ("--load-mode", "--lazy-mode", "-ot", "-np"):
@@ -46,8 +43,8 @@ class AgentTests(unittest.TestCase):
 class FileTests(TempDirTestCase):
     def test_written_files_are_valid_plists_that_pass_every_check(self) -> None:
         programs = Programs(self.tmp / "home", PROGRAMS.assistant, PROGRAMS.llama_server, PROGRAMS.hindsight)
-        written = write_agents(programs, self.tmp / "LaunchAgents", learning=True)
-        self.assertEqual(len(written), 5)
+        written = write_agents(programs, self.tmp / "LaunchAgents", learning=True, local_model="external")
+        self.assertEqual(len(written), 3)
         for path in written:
             with self.subTest(path=path.name):
                 data = path.read_bytes()
@@ -56,6 +53,13 @@ class FileTests(TempDirTestCase):
                 self.assertEqual(check_plist(data, path.stem), [])
                 self.assertEqual(path.stat().st_mode & 0o777, 0o644)
         self.assertTrue((programs.home / "logs").is_dir())
+
+    def test_with_the_app_the_voice_servers_agent_is_named_for_removal(self) -> None:
+        self.assertEqual(app_agent_note(self.tmp), "", "nothing to say when the agent isn't there")
+        (self.tmp / "com.assistant.voice.plist").write_text("x", encoding="utf-8")
+        note = app_agent_note(self.tmp)
+        self.assertIn("launchctl bootout gui/$(id -u)/com.assistant.voice", note)
+        self.assertIn(str(self.tmp / "com.assistant.voice.plist"), note)
 
     def test_the_checker_catches_what_launchd_would_reject(self) -> None:
         good = agents(PROGRAMS)["com.assistant.voice"]
@@ -75,18 +79,7 @@ class SleepTests(unittest.TestCase):
     def test_the_local_model_sleeps_when_idle_and_never_with_mtp(self) -> None:
         programs = Programs(Path("/Users/owner/assistant-home"), Path("/opt/assistant/bin/assistant"),
                             Path("/opt/homebrew/bin/llama-server"), None)
-        arguments = agents(programs)["com.assistant.llama"]["ProgramArguments"]
+        arguments = agents(programs, local_model="external")["com.assistant.llama"]["ProgramArguments"]
         self.assertEqual(arguments[arguments.index("--sleep-idle-seconds") + 1], str(SLEEP_IDLE_SECONDS))
         self.assertNotIn("draft-mtp", arguments)
         self.assertEqual(arguments[arguments.index("--host") + 1], "127.0.0.1")
-
-
-class DuplexAgentTests(unittest.TestCase):
-    def test_the_engine_has_an_agent_only_when_live_conversation_is_on(self) -> None:
-        programs = Programs(Path("/Users/owner/assistant-home"), Path("/opt/assistant/bin/assistant"),
-                            Path("/opt/homebrew/bin/llama-server"), None)
-        self.assertNotIn("com.assistant.duplex", agents(programs))
-        agent = agents(programs, duplex=True)["com.assistant.duplex"]
-        self.assertEqual(agent["ProgramArguments"][1:], ["duplex", "serve"])
-        self.assertTrue(agent["KeepAlive"])
-        self.assertEqual(check_plist(plistlib.dumps(agent), "com.assistant.duplex"), [])

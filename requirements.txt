@@ -18,6 +18,10 @@ openwakeword>=0.6
 # anthropic>=0.60
 # local-deep-research>=0.4
 
+# Optional: training and hearing "Qwen wake up" (the "wakeword" extra)
+# onnx>=1.15
+# sounddevice>=0.4
+
 # Development
 pytest>=8
 ruff>=0.6

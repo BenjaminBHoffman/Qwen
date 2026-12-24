@@ -29,12 +29,9 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, ParamSpec, TypeVar
+from typing import Any
 
 log = logging.getLogger(__name__)
-
-P = ParamSpec("P")
-R = TypeVar("R")
 
 _SOURCE: contextvars.ContextVar[str] = contextvars.ContextVar("assistant_action_source", default="terminal")
 _VALID_SOURCE = re.compile(r"^(?:voice|review|schedule|terminal|device:[\w .'()-]{1,64})$")
@@ -65,7 +62,7 @@ def current_source() -> str:
     return _SOURCE.get()
 
 
-def carry_context(fn: Callable[P, R]) -> Callable[P, R]:
+def carry_context[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
     """Wrap ``fn`` so that, run on another thread, it sees this thread's context variables.
 
     That carries the action-log source and every other context variable, such as the telemetry tag. Each call runs

@@ -8,8 +8,7 @@ from pathlib import Path
 import yaml
 
 from assistant.core.actionlog import ActionLog
-from assistant.plugins.jobs import actions
-from assistant.plugins.jobs import review_screen
+from assistant.plugins.jobs import actions, review_screen
 from assistant.plugins.jobs.actions import AnsweringDialog, voice_fields
 from assistant.plugins.jobs.config import JobsPaths, init_jobs
 from assistant.plugins.jobs.forms import Field, LabelCache

@@ -9,8 +9,8 @@ import subprocess
 import sys
 import threading
 import types
-from concurrent.futures import ThreadPoolExecutor
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -146,8 +146,75 @@ class KokoroTests(TempDirTestCase):
         self.assertEqual({k: asked[1][k] for k in ("voice", "speed", "lang_code")},
                          {"voice": "bf_emma", "speed": 1.2, "lang_code": "b"})
         self.assertIsNone(tts.choose("system", model_name="m", voice="af_heart", speed=1, installed=lambda m: True))
-        self.assertIsInstance(tts.choose("auto", model_name="m", voice="af_heart", speed=1,
-                                         installed=lambda m: m == "mlx_audio"), KokoroSpeaker)
+        chosen = tts.choose("auto", model_name="m", voice="af_heart", speed=1, installed=lambda m: m == "mlx_audio")
+        assert isinstance(chosen, tts.PersonaSpeaker)
+        self.assertIsInstance(chosen.builtin, KokoroSpeaker, "Kokoro speaks, inside the persona's speaker")
+        self.assertIsNone(chosen.cloner, "no cloning model, no cloning")
+        cloning = tts.choose("auto", model_name="m", voice="af_heart", speed=1, cloning_model="clone/model",
+                             installed=lambda m: m == "mlx_audio")
+        assert cloning is not None
+        self.assertIsInstance(cloning.cloner, tts.CloningSpeaker)
+
+
+class CloningTests(TempDirTestCase):
+    """A persona's own voice (Q-CONV4): the clone once it has loaded, Kokoro until then, at the next sentence."""
+
+    def test_a_persona_with_a_recording_speaks_in_its_cloned_voice_and_kokoro_stands_in(self) -> None:
+        kokoro_asked: list[dict[str, Any]] = []
+        clone_asked: list[dict[str, Any]] = []
+
+        class Kokoro:
+            def generate(self, **options: Any) -> Any:
+                kokoro_asked.append(options)
+                yield types.SimpleNamespace(audio=np.zeros(2400, dtype=np.float32))
+
+        class Clone:
+            def generate(self, **options: Any) -> Any:
+                clone_asked.append(options)
+                yield types.SimpleNamespace(audio=np.zeros(4410, dtype=np.float32), sample_rate=44_100)
+
+        loaded = threading.Event()
+
+        def load_clone(name: str) -> Clone:
+            loaded.wait(10)
+            return Clone()
+
+        builtin = KokoroSpeaker("kokoro", voice="af_heart", loader=lambda name: Kokoro())
+        speaker = tts.PersonaSpeaker(builtin, tts.CloningSpeaker("clone/model", loader=load_clone))
+        speaker.start()
+        builtin.model(wait=5)
+        recording = self.tmp / "jarvis-voice.wav"
+        speaker.use(voice="bm_george", recording=recording, transcript="Good evening, sir.")
+        self.assertTrue(speaker.cloning)
+        first = speaker.wav("One moment.")
+        self.assertEqual((wav_format(first), kokoro_asked[-1]["voice"]), ((24_000, 1, 2), "bm_george"),
+                         "the clone is still loading: the built-in voice says it, never silence")
+        loaded.set()
+        assert speaker.cloner is not None
+        speaker.cloner.model(wait=5)
+        cloned = speaker.wav("Good evening.")
+        self.assertEqual(wav_format(cloned), (44_100, 1, 2), "the clone's own rate")
+        self.assertEqual(clone_asked[-1], {"text": "Good evening.", "ref_audio": str(recording),
+                                           "ref_text": "Good evening, sir."})
+        speaker.use(voice="af_heart")
+        speaker.wav("Back to normal.")
+        self.assertEqual((len(clone_asked), kokoro_asked[-1]["voice"]), (1, "af_heart"), "no recording, no clone")
+        sample = speaker.preview("Hello.", voice="bf_emma")
+        self.assertEqual((wav_format(sample), kokoro_asked[-1]["voice"], speaker.voice), ((24_000, 1, 2), "bf_emma",
+                                                                                          "af_heart"),
+                         "a preview doesn't switch the voice")
+        speaker.unload()
+        self.assertFalse(builtin.available or speaker.cloner.available, "both let go while Qwen sleeps")
+
+    def test_without_a_cloning_model_a_recording_changes_nothing(self) -> None:
+        builtin = KokoroSpeaker("kokoro", voice="af_heart", loader=lambda name: types.SimpleNamespace(
+            generate=lambda **options: iter([types.SimpleNamespace(audio=np.zeros(240, dtype=np.float32))])))
+        speaker = tts.PersonaSpeaker(builtin)
+        speaker.use(voice="bm_george", recording=self.tmp / "voice.wav")
+        self.assertFalse(speaker.cloning)
+        speaker.start()
+        builtin.model(wait=5)
+        self.assertEqual(wav_format(speaker.wav("Hi.")), (24_000, 1, 2))
 
 
 class WakeWordTests(TempDirTestCase):

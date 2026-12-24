@@ -76,8 +76,9 @@ class HomeTests(TempDirTestCase):
     def test_init_creates_the_starter_files_and_never_overwrites(self) -> None:
         home = Home(self.tmp / "home")
         created = init_home(home)
-        self.assertEqual(sorted(path.name for path in created), [".env", "assistant.yaml"])
+        self.assertEqual(sorted(path.name for path in created), [".env", "assistant.yaml", "contacts.yaml"])
         self.assertEqual(stat.S_IMODE(home.env.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(home.contacts.stat().st_mode), 0o600, "contacts are private too")
         home.assistant_yaml.write_text("name: Jarvis\n")
         self.assertEqual(init_home(home), [])
         self.assertEqual(home.assistant_yaml.read_text(), "name: Jarvis\n")

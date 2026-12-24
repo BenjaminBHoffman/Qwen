@@ -40,8 +40,8 @@ from .actionlog import ActionLog
 
 if TYPE_CHECKING:
     from .artifacts import Artifacts
-    from .learning import Learning
     from .decisions import Decisions
+    from .learning import Learning
     from .llm import LLM
     from .memory import Memory
     from .telemetry import Telemetry
@@ -99,13 +99,18 @@ Result = Reply | str | list[Reply] | Confirm | Dialog | Task
 
 @dataclass(frozen=True)
 class Action:
-    """One thing a capability can do. ``quick`` holds regexes matched against the whole request (FR-B1)."""
+    """One thing a capability can do. ``quick`` holds regexes matched against the whole request (FR-B1).
+
+    ``lookup`` marks an action that only reads (texts, the calendar, the weather) and answers within seconds: in a
+    conversation, its answer goes back to the brain, which says what it found (Q-CONV2). Any other action acts, and
+    its own reply (a question, a confirmation) ends the turn."""
 
     id: str
     description: str
     run: Callable[[Mapping[str, str]], Result]
     slots: tuple[str, ...] = ()
     quick: tuple[str, ...] = ()
+    lookup: bool = False
     _patterns: tuple[re.Pattern[str], ...] = field(init=False, repr=False, compare=False, default=())
 
     def __post_init__(self) -> None:
@@ -188,6 +193,36 @@ class PluginContext:
     decisions: Decisions | None = None
     artifacts: Artifacts | None = None
     learning: Learning | None = None
+    gate: Any = None
+    approvals: Any = None
+    contacts: Any = None
+
+
+@dataclass(frozen=True)
+class SetupField:
+    """One thing a setup sheet asks for (Q-PLUG2): ``kind`` is text, secret, choice, or bool. A secret goes straight
+    to the Keychain and is never shown again: its ``value`` says only "stored", or "" when there's none."""
+
+    key: str
+    label: str
+    kind: str = "text"
+    value: Any = ""
+    help: str = ""
+    choices: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Setup:
+    """A capability's setup sheet (Q-PLUG2): what it needs in plain words, the fields to fill in, and links to open
+    (System Settings panes, or a web page such as Google's app passwords). The doctor's checks show beside it."""
+
+    intro: str
+    fields: tuple[SetupField, ...] = ()
+    links: tuple[tuple[str, str], ...] = ()
+
+
+class SetupError(RuntimeError):
+    """What the owner filled in couldn't be used; the message says what to fix."""
 
 
 class Plugin(ABC):
@@ -221,6 +256,15 @@ class Plugin(ABC):
 
     def doctor(self) -> list[Check]:
         return []
+
+    def setup(self) -> Setup | None:
+        """The capability's setup sheet; ``None`` for one whose checks say all it needs."""
+        return None
+
+    def configure(self, values: Mapping[str, Any]) -> str:
+        """Apply what the owner filled in on the setup sheet, by field key; returns what to tell them. Secrets go only
+        to the Keychain. Raises ``SetupError`` with what to fix, having changed nothing."""
+        raise SetupError(f"{self.title} has nothing to fill in; its checks say what it needs.")
 
 
 class EntryPointLike(Protocol):

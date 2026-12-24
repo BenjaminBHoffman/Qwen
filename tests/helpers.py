@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 Answer = tuple[int, dict[str, str], Any]
 
@@ -113,11 +114,20 @@ def write_fake_cli(folder: Path, name: str, body: str) -> Path:
     return path
 
 
+def _no_exec(path: object, argv: object) -> None:
+    raise AssertionError(f"A test tried to replace the test process with {path}; stand in for it instead.")
+
+
 class TempDirTestCase(unittest.TestCase):
-    """Gives each test a fresh temporary folder in ``self.tmp``."""
+    """Gives each test a fresh temporary folder in ``self.tmp``.
+
+    No test may replace the test process (``os.execv``): one that tries fails at once, instead of the suite turning
+    into whatever program it started (found on the owner's Mac, where a test once started a real speech engine).
+    """
 
     def setUp(self) -> None:
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch("os.execv", _no_exec))
 
 
 def make_home(folder: Path, settings_yaml: str) -> Any:

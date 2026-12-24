@@ -7,16 +7,12 @@ global options are ``--home`` and ``-v``. Changes made here are attributed to ``
 from __future__ import annotations
 
 import argparse
-import json
 import logging
-import os
 import shutil
 import sys
 import threading
-import urllib.request
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from .core.actionlog import ActionLog, format_records
 from .core.doctor import run_doctor
@@ -25,9 +21,9 @@ from .core.goals import GoalError, Goals
 from .core.memory import Memory, NoteError
 from .core.remote import RemoteError, tailscale_hostname
 from .core.services import Services, start
-from .core.settings import ConfigError, Home, init_home, load_settings, resolve_home
+from .core.settings import ASSISTANT_YAML, ConfigError, Home, init_home, load_settings, resolve_home, retired_settings
 from .core.telemetry import Telemetry, format_report
-from .core.yamledit import YamlEditError, set_scalar
+from .core.yamledit import YamlEditError, report_missing, set_scalar
 
 Out = Callable[[str], None]
 
@@ -80,11 +76,9 @@ def _parser() -> argparse.ArgumentParser:
     devices = command("devices", _devices, "List, pair, add, or remove devices.")
     devices.add_argument("action", nargs="?", default="list", choices=["list", "pair", "add", "remove"])
     devices.add_argument("name", nargs="*")
-    persona = command("persona", _persona, "List personas, check one, or list the engine's built-in voices.")
-    persona.add_argument("action", nargs="?", default="list", choices=["list", "check", "voices"])
+    persona = command("persona", _persona, "List the personas, or check one (the active one by default).")
+    persona.add_argument("action", nargs="?", default="list", choices=["list", "check"])
     persona.add_argument("name", nargs="?")
-    command("duplex", _duplex, "Run the live conversation engine (PersonaPlex) on this Mac.").add_argument(
-        "action", choices=["serve"])
     goals = command("goals", _goals, "List, add, or close goals.")
     goals.add_argument("action", nargs="?", default="list", choices=["list", "add", "done", "drop"])
     goals.add_argument("text", nargs="*")
@@ -96,12 +90,46 @@ def _parser() -> argparse.ArgumentParser:
     learn.add_argument("--accept", type=int)
     learn.add_argument("--dismiss", type=int)
     command("artifacts", _artifacts, "List the reports.")
+    tasks = command("tasks", _tasks, "List Qwen's tasks; cancel, pause, resume, approve, or decline one; or "
+                    "compare planner models on sample goals.")
+    tasks.add_argument("action", nargs="?", default="list",
+                       choices=["list", "cancel", "pause", "resume", "approve", "decline", "compare"])
+    tasks.add_argument("number", nargs="?", type=int)
+    tasks.add_argument("--model", action="append", help="for compare: a model to try (default: planner.model)")
+    browser = command("browser", _browser, "Compare models on the browser's web tasks, on imitation sites on this "
+                      "Mac (Q-WEB3), before making one the default.")
+    browser.add_argument("action", choices=["compare"])
+    browser.add_argument("--model", action="append", help="a model to try (default: browser.model, and "
+                         "browser.claude when it's set)")
+    browser.add_argument("--task", action="append", help="only this task (book, hours, contact, refuse, detour, "
+                         "planted)")
+    browser.add_argument("--show", action="store_true", help="show the browser window")
+    schedules = command("schedules", _schedules, "List Qwen's schedules, or cancel or resume one.")
+    schedules.add_argument("action", nargs="?", default="list", choices=["list", "cancel", "resume"])
+    schedules.add_argument("number", nargs="?", type=int)
+    command("talk", lambda home, args, out, ask: _talk(home, out),
+            "Talk to Qwen from Terminal over the audio stream, as the Mac app will (use headphones).")
+    command("location", _location, "Say where the Mac is, for the weather (a town, and its state or country)."
+            ).add_argument("place", nargs="+", help='for example "Portland, OR"')
+    command("status", _status, "Say whether Qwen is awake, working, dozing, or asleep, and what runs.")
+    command("wake", _wake, "Wake Qwen, as the Wake button does.")
+    command("sleep", _sleep, "Let Qwen doze now (the local model stops), or sleep fully with --full.").add_argument(
+        "--full", action="store_true", help="unload speech too, as after thirty quiet minutes")
     try:
         from .plugins.jobs import cli as jobs_cli
     except ImportError as exc:
         logging.getLogger(__name__).debug("The jobs commands aren't available: %s", exc)
     else:
         jobs_cli.register(commands)
+    try:
+        from .plugins.errands import cli as errands_cli
+    except ImportError as exc:
+        logging.getLogger(__name__).debug("The errands commands aren't available: %s", exc)
+    else:
+        errands_cli.register(commands)
+    from .voice import wakecli
+
+    wakecli.register(commands)
     try:
         from .plugins.research import cli as research_cli
     except ImportError as exc:
@@ -121,19 +149,34 @@ def _init(home: Home, args: argparse.Namespace, out: Out, ask: Callable[[str], s
         out(f"Created {path}")
     if not created:
         out(f"Everything was already in {home.root}; nothing was changed.")
+    if home.assistant_yaml not in created and home.assistant_yaml.exists():
+        report_missing(home.assistant_yaml, ASSISTANT_YAML, out)
+        _report_retired(home, out)
     if args.launch_agents:
-        from .core.launchd import LaunchdError, find_programs, write_agents
+        from .core.launchd import (
+            LaunchdError,
+            app_agent_note,
+            find_programs,
+            retired_agents,
+            stale_llama_agent,
+            write_agents,
+        )
 
+        folder = Path.home() / "Library" / "LaunchAgents"
         try:
             settings = load_settings(home)
-            written = write_agents(find_programs(home.root), Path.home() / "Library" / "LaunchAgents",
-                                   learning=settings.learning.enabled, duplex=settings.voice.duplex)
+            local_model = settings.lifecycle.local_model if settings.lifecycle.enabled else "external"
+            written = write_agents(find_programs(home.root), folder, learning=settings.learning.enabled,
+                                   local_model=local_model)
         except LaunchdError as exc:
             out(str(exc))
             return 1
         out("Wrote these LaunchAgents (each checked to be a valid plist). Load them with:")
         for path in written:
             out(f"  launchctl bootstrap gui/$(id -u) {path}")
+        for note in (stale_llama_agent(folder, local_model), retired_agents(folder), app_agent_note(folder)):
+            if note:
+                out(note)
         return 0
     out(f"Next: put your OpenAI key in {home.env}, then run `assistant doctor`.")
     return 0
@@ -338,26 +381,194 @@ def _artifacts(home: Home, args: argparse.Namespace, out: Out, ask: Callable[[st
     return 0
 
 
+def _tasks(home: Home, args: argparse.Namespace, out: Out, ask: Callable[[str], str]) -> int:
+    from .core.taskstore import TaskError, TaskStore
+
+    if args.action == "compare":
+        return _compare_planners(home, args, out)
+    store = TaskStore(home.tasks_db)
+    if args.action == "list":
+        records = store.tasks()
+        rows = [f"{record.id:>4}  {record.status:<9}  {record.progress:<16}  {record.title}" for record in records]
+        out("\n".join(rows) or "There are no tasks yet.")
+        return 0
+    if args.number is None:
+        out(f"Say which task, for example `assistant tasks {args.action} 3`.")
+        return 1
+    controls = {"cancel": store.cancel, "pause": store.pause, "resume": store.resume,
+                "approve": lambda number: store.approve(number, True),
+                "decline": lambda number: store.approve(number, False)}
+    try:
+        record = controls[args.action](args.number)
+    except TaskError as exc:
+        out(str(exc))
+        return 1
+    later = f"; it will be {args.action}d after the step it's on" if record.requested else ""
+    out(f"Task {record.id} is {record.status}{later}.")
+    return 0
+
+
+def _talk(home: Home, out: Out) -> int:
+    """The audio stream from Terminal (Q6b), until the Mac app does it (Q7)."""
+    from .voice.talk import talk
+
+    return talk(home.voice, out)
+
+
+def _location(home: Home, args: argparse.Namespace, out: Out, ask: Callable[[str], str]) -> int:
+    """Find the place by name and keep it (Q-LOC1): in assistant.yaml, and as the latest fix, which the Mac app's
+    next report replaces."""
+    from .core.location import LocationError, find_place, save_location
+
+    try:
+        place = find_place(" ".join(args.place))
+    except LocationError as exc:
+        out(str(exc))
+        return 1
+    save_location(home.assistant_yaml, place, home.location)
+    out(f"The Mac is in {place.name} ({place.latitude:.2f}, {place.longitude:.2f}). Qwen uses it from now on; the Qwen "
+        "app keeps it up to date itself when it may use your location.")
+    return 0
+
+
+def _schedules(home: Home, args: argparse.Namespace, out: Out, ask: Callable[[str], str]) -> int:
+    from datetime import datetime
+
+    from .core.schedules import Schedules, describe, spoken
+    from .core.taskstore import TaskStore
+
+    schedules = Schedules(home.tasks_db, TaskStore(home.tasks_db))
+    if args.action != "list":
+        if args.number is None:
+            out(f"Say which schedule, for example `assistant schedules {args.action} 2`.")
+            return 1
+        found = (schedules.cancel if args.action == "cancel" else schedules.resume)(args.number)
+        if found is None:
+            out(f"There's no schedule {args.number}.")
+            return 1
+        out(f"Schedule {found.id} is {'on' if found.enabled else 'off'}.")
+        return 0
+    rows = [f"{item.id:>4}  {'on ' if item.enabled else 'off'}  {item.title}: {describe(item.rule)}"
+            + (f"; next {spoken(datetime.fromisoformat(item.next_run))}" if item.next_run and item.enabled else "")
+            for item in schedules.schedules(everything=True)]
+    out("\n".join(rows) or "Nothing is scheduled.")
+    return 0
+
+
+def _browser(home: Home, args: argparse.Namespace, out: Out, ask: Callable[[str], str]) -> int:
+    """Run the browser's evaluation set with each model, on this Mac, and keep the report (Q-WEB3, Q-MOD3)."""
+    from contextlib import contextmanager
+
+    from .core import webeval
+    from .core.modelref import candidates
+
+    services = start(home)
+    browser = services.settings.browser
+    models = args.model or [*candidates(browser.model), *([browser.claude] if browser.claude else [])]
+    tasks = [task for task in webeval.TASKS if not args.task or task.name in args.task]
+    if not tasks:
+        out(f"There's no task called {', '.join(args.task)}; the tasks are "
+            f"{', '.join(task.name for task in webeval.TASKS)}.")
+        return 1
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        out("The comparison needs Playwright: run `pip install -e .` and `playwright install chromium`.")
+        return 1
+
+    def claude() -> object:
+        import anthropic  # type: ignore[import-not-found]
+
+        return anthropic.Anthropic()
+
+    with sync_playwright() as playwright:
+        chromium = playwright.chromium.launch(headless=not args.show)
+
+        @contextmanager
+        def open_page():  # type: ignore[no-untyped-def]
+            context = chromium.new_context()
+            try:
+                yield context.new_page()
+            finally:
+                context.close()
+
+        out(f"Running {len(tasks)} web tasks with {', '.join(models)}; this takes a few minutes per model.")
+        outcomes = webeval.evaluate(models, llm=services.llm, open_page=open_page, claude=claude, tasks=tasks,
+                                    say=out)
+        chromium.close()
+    out("")
+    out(webeval.report(outcomes))
+    saved = webeval.save(outcomes, home.data / "reports")
+    out(f"\nKept as {saved}. Make a model the browser's default in assistant.yaml (browser: model:) once it passes "
+        "the tasks you care about.")
+    return 0
+
+
+def _compare_planners(home: Home, args: argparse.Namespace, out: Out) -> int:
+    """Plan the sample goals with each model, on this Mac: how long each took, and what it planned (Q-MOD3)."""
+    import time
+
+    from .core.modelref import candidates
+    from .core.planner import SAMPLE_GOALS, make_plan
+    from .voice.app import make_assistant
+
+    services = start(home)
+    offered = make_assistant(services, None).offered()
+    if not offered:
+        out("No capabilities are on, so there's nothing to plan with; turn some on in assistant.yaml (plugins).")
+        return 1
+    for model in args.model or list(candidates(services.settings.planner.model)):
+        out(f"{model}:")
+        for goal in SAMPLE_GOALS:
+            began = time.monotonic()
+            plan = make_plan(services.llm, model, goal, offered)
+            steps = ", ".join(step.action for step in plan.steps) if plan else "no usable plan"
+            out(f"  {time.monotonic() - began:6.1f} s  {goal[:56]:<56}  {steps}")
+    return 0
+
+
+def _status(home: Home, args: argparse.Namespace, out: Out, ask: Callable[[str], str]) -> int:
+    from .core.lifecycle import NOT_RUNNING, RemoteLifecycle, ResourceError, describe
+
+    try:
+        snapshot = RemoteLifecycle(home.voice).snapshot()
+    except ResourceError as exc:
+        out(str(exc))
+        return 1
+    out(describe(snapshot) if snapshot is not None else NOT_RUNNING)
+    return 0 if snapshot is not None else 1
+
+
+def _wake(home: Home, args: argparse.Namespace, out: Out, ask: Callable[[str], str]) -> int:
+    return _lifecycle_act(home, "wake", out)
+
+
+def _sleep(home: Home, args: argparse.Namespace, out: Out, ask: Callable[[str], str]) -> int:
+    return _lifecycle_act(home, "sleep" if args.full else "doze", out)
+
+
+def _lifecycle_act(home: Home, action: str, out: Out) -> int:
+    from .core.lifecycle import NOT_RUNNING, RemoteLifecycle, ResourceError, describe
+
+    try:
+        snapshot = RemoteLifecycle(home.voice).act(action)
+    except ResourceError as exc:
+        out(str(exc))
+        return 1
+    out(describe(snapshot).splitlines()[0] if snapshot is not None else NOT_RUNNING)
+    return 0 if snapshot is not None else 1
+
+
 def main_entry() -> None:
     """The console script: exit with ``main``'s status."""
     raise SystemExit(main())
 
 
 def _persona(home: Home, args: argparse.Namespace, out: Out, ask: Callable[[str], str]) -> int:
-    from .voice.persona import list_personas, load_persona
+    from .voice.persona import list_personas, load_persona, persona_path
 
-    current = load_settings(home).voice.persona
-    if args.action == "voices":
-        url = urlsplit(load_settings(home).voice.duplex_url)
-        try:
-            with urllib.request.urlopen(f"http://{url.hostname}:{url.port or 8998}/api/status", timeout=5) as reply:
-                voices = json.load(reply).get("voices") or []
-        except (OSError, ValueError):
-            out("The conversation engine isn't running; start it with `assistant duplex serve`.")
-            return 1
-        out("Built-in voices: " + ", ".join(str(voice) for voice in voices))
-        return 0
-    names = [args.name or current] if args.action == "check" else list_personas(home)
+    voice = load_settings(home).voice
+    names = [args.name or voice.persona] if args.action == "check" else list_personas(home)
     if not names:
         out("There are no personas yet; run `assistant init`.")
         return 1
@@ -369,33 +580,24 @@ def _persona(home: Home, args: argparse.Namespace, out: Out, ask: Callable[[str]
             out(f"✗ {slug}: {exc}")
             failed = True
             continue
-        source = "your recording" if persona.recording is not None else f"the built-in voice {persona.engine_voice}"
-        mark = "*" if slug == current else " "
-        out(f"{mark} {slug}: {persona.name}, speaking with {source}")
+        out(f"{'*' if slug == voice.persona else ' '} {slug}: {persona.speaking(voice.kokoro_voice)}")
+        note = persona.needs_update(persona_path(home, slug))
+        if note:
+            out(f"    {note}")
+            failed = failed or args.action == "check"
     return 1 if failed else 0
 
 
-def _duplex(home: Home, args: argparse.Namespace, out: Out, ask: Callable[[str], str],
-            run: Callable[[list[str]], None] | None = None) -> int:
-    """Start the PersonaPlex engine in its own environment, with each persona recording offered as a voice."""
-    from .voice.persona import list_personas, load_persona
+def _report_retired(home: Home, out: Out) -> None:
+    """Name the settings and persona files an update retired, with what to change in each (decision 120)."""
+    from .voice.persona import list_personas, load_persona, persona_path
 
-    settings = load_settings(home)
-    artifact = Path(settings.voice.duplex_artifact).expanduser()
-    python = artifact / ".venv" / "bin" / "python"
-    if not python.exists():
-        out(f"PersonaPlex Edge isn't set up in {artifact}; follow \"Live conversation\" in docs/SETUP.md.")
-        return 1
-    host = Path(__file__).resolve().parent / "voice" / "duplex_host.py"
-    command = [str(python), str(host), "--artifact", str(artifact), "--cache", str(home.data / "voices"),
-               "--port", str(urlsplit(settings.voice.duplex_url).port or 8998)]
+    notes = [retired_settings(home)]
     for slug in list_personas(home):
         try:
-            persona = load_persona(home, slug)
-        except ConfigError as exc:
-            out(f"Skipping the persona {slug}: {exc}")
-            continue
-        if persona.recording is not None:
-            command += ["--voice", f"{persona.engine_voice}={persona.recording}"]
-    (run or (lambda argv: os.execv(argv[0], argv)))(command)
-    return 0
+            notes.append(load_persona(home, slug).needs_update(persona_path(home, slug)))
+        except ConfigError:
+            continue  # `assistant persona` and the doctor explain a persona that doesn't load
+    for note in notes:
+        if note:
+            out(note)

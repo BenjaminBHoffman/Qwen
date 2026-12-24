@@ -1,0 +1,86 @@
+{
+  "capabilities": [
+    {
+      "builtin": true,
+      "checks": [],
+      "name": "jobs",
+      "on": false,
+      "problem": "",
+      "running": false,
+      "title": "Jobs"
+    },
+    {
+      "builtin": true,
+      "checks": [],
+      "name": "research",
+      "on": false,
+      "problem": "",
+      "running": false,
+      "title": "Research"
+    },
+    {
+      "builtin": true,
+      "checks": [],
+      "name": "mail",
+      "on": false,
+      "problem": "",
+      "running": false,
+      "title": "Email and calendar"
+    },
+    {
+      "builtin": true,
+      "checks": [],
+      "name": "messages",
+      "on": false,
+      "problem": "",
+      "running": false,
+      "title": "Messages"
+    },
+    {
+      "builtin": true,
+      "checks": [],
+      "name": "errands",
+      "on": false,
+      "problem": "",
+      "running": false,
+      "title": "Errands"
+    },
+    {
+      "builtin": true,
+      "checks": [],
+      "name": "images",
+      "on": false,
+      "problem": "",
+      "running": false,
+      "title": "Images"
+    },
+    {
+      "builtin": true,
+      "checks": [],
+      "name": "weather",
+      "on": false,
+      "problem": "",
+      "running": false,
+      "title": "Weather"
+    },
+    {
+      "builtin": true,
+      "checks": [],
+      "name": "mcp",
+      "on": false,
+      "problem": "",
+      "running": false,
+      "title": "MCP servers"
+    },
+    {
+      "builtin": false,
+      "checks": [],
+      "name": "phone",
+      "on": true,
+      "problem": "",
+      "running": true,
+      "title": "Phone"
+    }
+  ],
+  "checked": true
+}

@@ -10,17 +10,22 @@ is too short to count as talking. The page's Content-Security-Policy stays on, s
 from __future__ import annotations
 
 import math
+import threading
 import time
 import wave
 from array import array
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from playwright.sync_api import Page, sync_playwright
 
+from assistant.core.announce import Announcement, Announcer
 from assistant.core.artifacts import Artifacts
 from assistant.core.plugin import Reply
 from assistant.core.remote import Devices
-from assistant.voice.server import VoiceServer, VoiceSettings
+from assistant.voice.assistant import Sentence
+from assistant.voice.server import LISTENING, VoiceServer, VoiceSettings
 from tests.helpers import TempDirTestCase
 from tests.voice_fakes import FakeConversation, FakeSpeaker, FakeTranscriber, FakeWake
 
@@ -86,7 +91,7 @@ class WindowTestCase(TempDirTestCase):
         self.server.start()
         self.addCleanup(self.server.stop)
 
-    def open(self, mic: Path | None = None) -> Page:
+    def open(self, mic: Path | None = None, path: str = "/") -> Page:
         args = ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream",
                 "--autoplay-policy=no-user-gesture-required"]
         if mic is not None:
@@ -96,7 +101,7 @@ class WindowTestCase(TempDirTestCase):
         self.addCleanup(browser.close)
         page = browser.new_page()
         page.add_init_script(RECORD_STATES)
-        page.goto(f"http://127.0.0.1:{self.server.port}/")
+        page.goto(f"http://127.0.0.1:{self.server.port}{path}")
         self.wait(page, "document.body.dataset.state === 'idle'")
         return page
 
@@ -111,6 +116,15 @@ class WindowTestCase(TempDirTestCase):
                 return
             page.wait_for_timeout(50)
         self.fail(f"Waited {seconds:g} s for {expression!r}; the window went through {states(page)}")
+
+    def until(self, check: Callable[[], bool], seconds: float = 15) -> None:
+        """Wait for something on the Mac's side (the announcer, the stand-ins), polling from Python."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if check():
+                return
+            time.sleep(0.05)
+        self.fail(f"Waited {seconds:g} s for the Mac's side")
 
 
 class RenderingTests(WindowTestCase):
@@ -213,3 +227,182 @@ class FailureMessageTests(WindowTestCase):
         text = page.inner_text("body")
         self.assertIn("(RuntimeError: There is no Stream(gpu, 0) in current thread.)", text)
         self.assertNotIn("reach the Mac", text)
+
+
+class WakeListeningTests(WindowTestCase):
+    def test_im_listening_listens_even_after_a_typed_request(self) -> None:
+        """Found writing Q5: the window listened after "I'm listening." only if its last request was spoken, so the
+        wake phrase heard on the Mac (decision 135) left a window that was last typed into silent."""
+        page = self.open(write_mic(self.tmp / "quiet.wav", [("silence", 12.0)]))
+        self.type(page, "hello")
+        self.wait(page, "window.__states.some((entry) => entry[0] === 'speaking')")
+        self.wait(page, "document.body.dataset.state === 'idle'")
+        page.evaluate("window.__states.length = 0")
+        self.server.push(LISTENING, follow_up=True, where="mac")
+        self.wait(page, "window.__states.some((entry) => entry[0] === 'listening')", seconds=15)
+        self.assertEqual(states(page)[:2], ["speaking", "listening"])
+
+
+class AnnouncementWindowTests(WindowTestCase):
+    """Announcements in the window (Q-NOTE1 to Q-NOTE4), with a real announcer and short waits."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sent: list[str] = []
+        self.quiet = False
+        self.reports: list[str] = []
+
+        def notify(title: str, message: str, **_options: Any) -> list[str]:
+            self.sent.append(message)
+            return []
+
+        self.announcer = Announcer(push=lambda say, show, **more: self.server.push(say, show, **more).id,
+                                   notify=notify, listen_seconds=2.0, focus=lambda: self.quiet)
+        heard = self.announcer.heard
+
+        def spy(event: int, state: str, seconds: float = 0.0) -> bool:
+            self.reports.append(state)
+            return heard(event, state, seconds)
+
+        self.announcer.heard = spy  # type: ignore[method-assign]
+        self.server.announcer = self.announcer
+        stop = threading.Event()
+        threading.Thread(target=self.announcer.run, args=(stop, 0.1), daemon=True).start()
+        self.addCleanup(stop.set)
+
+    def buttons(self, page: Page) -> list[list[str]]:
+        return page.evaluate("[...document.querySelectorAll('#quick button')].map((b) => [b.textContent, "
+                             "b.className])")
+
+    def test_an_announcement_is_said_reported_and_answered_with_got_it(self) -> None:
+        page = self.open()
+        self.announcer.announce(Announcement("I finished the research.", kind="done"))
+        self.wait(page, "[...document.querySelectorAll('#quick button')].some((b) => b.textContent === 'Got it')")
+        self.until(lambda: "spoken" in self.reports)
+        self.assertIn("I finished the research.", [text for text, _ in self.speaker.calls])
+        self.assertNotIn("listening", states(page), "typed only: no microphone prompt for an answer")
+        page.click("#quick button")
+        self.until(lambda: self.announcer.waiting() == 0)
+        time.sleep(2.5)
+        self.assertEqual(self.sent, [], "answered, so no notification")
+        began = time.monotonic()
+        self.announcer.announce(Announcement("Rain at 4.", kind="done"))
+        self.until(lambda: self.sent == ["Rain at 4."])
+        self.assertLess(time.monotonic() - began, 8, "said, then two quiet seconds: sooner than nobody hearing it")
+
+    def test_on_the_mac_the_app_says_it_and_the_window_only_shows_it(self) -> None:
+        page = self.open()
+        self.server.app_stream(+1)
+        self.announcer.announce(Announcement("Your report is ready.", kind="done"))
+        self.wait(page, "document.body.innerText.includes('Your report is ready.')")
+        page.wait_for_timeout(1000)
+        self.assertEqual((self.speaker.calls, self.reports), ([], []), "the app says it; the window doesn't again")
+        self.server.app_stream(-1)
+        self.announcer.announce(Announcement("Rain at 4.", kind="done"))
+        self.until(lambda: any(text == "Rain at 4." for text, _ in self.speaker.calls))
+
+    def test_a_busy_window_says_it_when_its_free(self) -> None:
+        self.conversation.script["read"] = [Reply("First sentence. Second sentence. Third sentence.")]
+        self.speaker.seconds = 1.0
+        page = self.open()
+        self.type(page, "read")
+        self.wait(page, "document.body.dataset.state === 'speaking'")
+        self.announcer.announce(Announcement("Rain at 4.", kind="done"))
+        self.until(lambda: any(text == "Rain at 4." for text, _ in self.speaker.calls), seconds=20)
+        self.assertEqual([text for text, _ in self.speaker.calls],
+                         ["First sentence.", "Second sentence.", "Third sentence.", "Rain at 4."],
+                         "after the reply, never over it")
+        self.until(lambda: "spoken" in self.reports)
+        self.assertEqual(self.reports[:2], ["pending", "spoken"])
+
+    def test_a_quiet_announcement_is_shown_not_said_and_notified_at_once(self) -> None:
+        page = self.open()
+        self.quiet = True
+        self.announcer.announce(Announcement("Reminder: call Mom.", kind="reminder"))
+        self.assertEqual(self.sent, ["Reminder: call Mom."])
+        self.wait(page, "document.body.innerText.includes('Reminder: call Mom.')")
+        page.wait_for_timeout(1000)
+        self.assertNotIn("speaking", states(page))
+        self.assertEqual(self.speaker.calls, [])
+
+    def test_a_notification_link_opens_the_approval_and_a_tap_decides(self) -> None:
+        self.conversation.waiting = [{"target": "task 5", "summary": "telling Sam", "why": "Send it to Sam?"}]
+        page = self.open(path="/?approval=task+5&answer=decline")
+        self.wait(page, "document.body.innerText.includes('Waiting for your approval: telling Sam.')")
+        self.assertEqual(page.evaluate("location.search"), "", "a reload won't show it again")
+        self.assertEqual(self.buttons(page), [["Approve", ""], ["Decline", "suggested"]])
+        self.assertEqual(self.conversation.decided, [], "opening the link decided nothing")
+        page.click("#quick button:has-text('Decline')")
+        self.wait(page, "document.body.innerText.includes('Declined: task 5.')")
+        self.assertEqual(self.conversation.decided, [("task 5", False, "voice")])
+        page.goto(f"http://127.0.0.1:{self.server.port}/?approval=3")
+        self.wait(page, "document.body.innerText.includes(\"That isn't waiting for your approval any more.\")")
+
+    def test_two_at_once_are_said_in_turn_and_the_second_says_it_must_wait(self) -> None:
+        """Found reviewing Q5: the second of two announcements in one poll didn't say it was waiting, so behind a
+        long first one it could become a notification before its turn."""
+        self.speaker.seconds = 0.5
+        page = self.open()
+        self.announcer.announce(Announcement("First update.", kind="done"))
+        self.announcer.announce(Announcement("Second update.", kind="done"))
+        self.until(lambda: self.reports.count("spoken") == 2, seconds=20)
+        self.assertEqual([text for text, _ in self.speaker.calls], ["First update.", "Second update."])
+        self.assertEqual(self.reports, ["pending", "spoken", "spoken"])
+        self.assertEqual(states(page).count("speaking"), 2)
+
+
+class StreamingWindowTests(WindowTestCase):
+    """The streamed conversation in the window (Q-CONV1, Q-CONV6), end to end with stand-in recognition, model, and
+    speech."""
+
+    def test_speech_starts_on_the_first_sentence_while_the_rest_is_written(self) -> None:
+        self.conversation.streamed["tell me"] = [Sentence("First."), 1.5, Sentence("Second.")]
+        page = self.open()
+        asked = time.monotonic()
+        self.type(page, "tell me")
+        self.until(lambda: len(self.speaker.calls) == 2, seconds=15)
+        [(first, first_at), (second, _second_at)] = self.speaker.calls
+        self.assertEqual((first, second), ("First.", "Second."))
+        self.assertLess(first_at - asked, 1.2, "the first sentence's voice was asked for before the second existed")
+        self.wait(page, "document.body.dataset.state === 'idle'")
+        self.assertEqual(page.evaluate("[...document.querySelectorAll('li.assistant .say')].map((p) => "
+                                       "p.textContent)"), ["First. Second."], "one line, filled in as it came")
+
+    def test_talking_over_a_streamed_answer_stops_the_speech_and_the_turn(self) -> None:
+        self.conversation.streamed["tell me a story"] = [Sentence("Once upon a time."),
+                                                         *([0.4, Sentence("It went on.")] * 25)]
+        self.transcriber.text = "tell me a story"
+        self.speaker.seconds = 2.0
+        page = self.open(write_mic(self.tmp / "mic.wav", [("silence", 1.0), ("speech", 2.0), ("silence", 2.0)]))
+        page.click("#dial")
+        self.wait(page, SPOKE_THEN_LISTENED, seconds=25)
+        self.until(lambda: any(text == "tell me a story" for text, _ in self.conversation.ended), seconds=5)
+        said = [text for text, _ in self.speaker.calls]
+        self.assertLess(said.count("It went on."), 10, "the turn on the Mac stopped too, not after 25 sentences")
+
+    def test_the_end_of_a_short_turn_comes_sooner_than_before(self) -> None:
+        self.transcriber.text = "yes"
+        page = self.open(write_mic(self.tmp / "short.wav", [("silence", 0.8), ("speech", 0.5), ("silence", 4.0)]))
+        page.click("#dial")
+        self.wait(page, "window.__states.some((entry) => entry[0] === 'thinking')", seconds=15)
+        timeline = page.evaluate("window.__states")
+        listened = next(at for state, at in timeline if state == "listening")
+        thought = next(at for state, at in timeline if state == "thinking")
+        quiet = (thought - listened) / 1000 - 1.3
+        self.assertLess(quiet, 1.0, "the old fixed wait was 1.2 seconds of quiet")
+        self.assertGreater(quiet, 0.3, "but not so short that a pause ends the turn")
+
+    def test_latency_from_the_end_of_a_turn_to_speech_is_within_the_target(self) -> None:
+        self.conversation.streamed["what's the weather"] = [Sentence("It's 41 degrees and raining."),
+                                                            Sentence("Bring an umbrella.")]
+        self.transcriber.text = "what's the weather"
+        page = self.open(write_mic(self.tmp / "ask.wav", [("silence", 0.8), ("speech", 1.0), ("silence", 4.0)]))
+        page.evaluate("window.__played = []; document.getElementById('voice').addEventListener('playing', "
+                      "() => window.__played.push(performance.now()))")
+        page.click("#dial")
+        self.wait(page, "window.__played.length > 0", seconds=20)
+        timeline = page.evaluate("window.__states")
+        thought = next(at for state, at in timeline if state == "thinking")
+        latency = (page.evaluate("window.__played[0]") - thought) / 1000
+        print(f"\n  end of turn to speech, with stand-ins: {latency * 1000:.0f} ms", end=" ")
+        self.assertLess(latency, 1.0, "Q-CONV1's target; on the Mac the real engines add their own time")

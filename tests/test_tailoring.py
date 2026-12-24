@@ -8,6 +8,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any, ClassVar
 
 from assistant.core.llm import LLM, Completion, ModelUnavailable, Request
 from assistant.core.modelref import ModelRef
@@ -100,13 +101,19 @@ class TailorTests(TempDirTestCase):
 
 
 class MappingTests(TempDirTestCase):
-    FIELDS = [Field("#email", "Email", "email", True), Field("#auth", "Authorized to work here?", "radio", True,
-                                                            ("Yes", "No")),
-              Field("#ssn", "Social Security Number", "text", True), Field("#why", "Why us?", "textarea", True),
-              Field("#terms", "I agree to the terms", "checkbox", True),
-              Field("#years", "Years of Python?", "text", False)]
-    PROFILE = {"email": "jordan.rivera@example.com", "work_authorization": {"US": "Yes", "CA": "No"},
-               "consents": {"terms": True}}
+    FIELDS: ClassVar[list[Field]] = [
+        Field("#email", "Email", "email", True),
+        Field("#auth", "Authorized to work here?", "radio", True, ("Yes", "No")),
+        Field("#ssn", "Social Security Number", "text", True),
+        Field("#why", "Why us?", "textarea", True),
+        Field("#terms", "I agree to the terms", "checkbox", True),
+        Field("#years", "Years of Python?", "text", False),
+    ]
+    PROFILE: ClassVar[dict[str, Any]] = {
+        "email": "jordan.rivera@example.com",
+        "work_authorization": {"US": "Yes", "CA": "No"},
+        "consents": {"terms": True},
+    }
 
     def mapping(self, answer: object) -> tuple[dict[str, FieldMap], list[str]]:
         prompts: list[str] = []

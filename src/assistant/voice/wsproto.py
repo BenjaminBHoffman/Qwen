@@ -1,8 +1,8 @@
-"""A small WebSocket implementation (RFC 6455) for live conversation, with no third-party dependency.
+"""A small WebSocket implementation (RFC 6455), with no third-party dependency.
 
 The voice server is built on the standard library's HTTP server, which can't speak WebSocket; this module adds the
-handshake and framing for both sides: the window's connection to the server, and the server's connection to the
-local PersonaPlex engine.
+handshake and framing for both sides of a connection. Nothing uses it yet: it's kept for the streaming
+conversation's audio, which needs a channel open in both directions (Q-CONV1, Q-APP6; decision 123).
 
 Guarantees:
 - Handshakes are checked both ways (``Sec-WebSocket-Accept``, version 13); a client's frames must be masked and a
@@ -15,6 +15,7 @@ Guarantees:
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -112,10 +113,8 @@ class WebSocket:
         if not self.closed:
             self.closed = True
             if self._close_socket is not None:
-                try:
+                with contextlib.suppress(OSError):
                     self._close_socket()
-                except OSError:
-                    pass
 
     def _send(self, opcode: int, payload: bytes, *, swallow: bool = False) -> None:
         if self.closed:

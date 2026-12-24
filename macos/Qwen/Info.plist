@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>local.qwen.app</string>
+	<key>CFBundleName</key>
+	<string>Qwen</string>
+	<key>CFBundleDisplayName</key>
+	<string>Qwen</string>
+	<key>CFBundleExecutable</key>
+	<string>Qwen</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Qwen listens for "Qwen wake up" and for what you say to it. What it hears stays on this Mac.</string>
+	<key>NSLocationUsageDescription</key>
+	<string>Qwen uses where the Mac is for the weather and for "near me". Only a rounded position, about a kilometer, leaves the Mac.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>QwenHome</key>
+	<string>~/assistant-home</string>
+	<key>QwenAssistant</key>
+	<string></string>
+</dict>
+</plist>

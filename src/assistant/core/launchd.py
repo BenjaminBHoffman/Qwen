@@ -5,8 +5,11 @@ themselves and come back if they crash. On a Mac that means one LaunchAgent per 
 every one is a well-formed plist by construction, and the tests can check each, rather than trusting hand-typed XML.
 
 Guarantees:
-- ``com.assistant.llama``, ``com.assistant.voice``, and (with learning on) ``com.assistant.hindsight`` start at login
-  and are kept alive; ``com.assistant.jobs`` runs at 10:00, 14:00, and 18:00, and ``com.assistant.brief`` at 08:30.
+- ``com.assistant.voice`` (and, with learning on, ``com.assistant.hindsight``) start at login and are kept alive.
+  With the Qwen app, the app runs the voice server instead (``app_agent_note`` says how to remove the agent).
+  ``com.assistant.llama`` is written only with ``lifecycle.local_model: external``: otherwise the lifecycle runs the
+  local model (decision 129). The job runs and the morning brief are Qwen's own schedules (decision 143), so
+  ``com.assistant.jobs`` and ``com.assistant.brief`` are no longer written; ``retired_agents`` says how to remove them.
 - Every program path is absolute (launchd doesn't expand ``~`` or search a shell's PATH), and every service gets a
   PATH that includes Homebrew and TeX, plus ``ASSISTANT_HOME``. Output goes to ``$ASSISTANT_HOME/logs``.
 - Every server listens on 127.0.0.1 only (NFR-2.1). llama-server gets ``--host 127.0.0.1`` and the flags that keep
@@ -27,18 +30,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .localmodel import flags
+
 PATH = "/opt/homebrew/bin:/usr/local/bin:/Library/TeX/texbin:/usr/bin:/bin:/usr/sbin:/sbin"
-MODEL = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS"
-SLEEP_IDLE_SECONDS = 600
-# --sleep-idle-seconds frees the model's memory after 10 minutes without requests and reloads it on the next one,
-# so an idle server costs nearly nothing; health checks don't count as activity. Don't combine it with MTP
-# (--spec-type draft-mtp): llama.cpp can fail to reload an MTP model after sleeping.
-LLAMA_FLAGS = (
-    "-hf", MODEL, "--jinja", "-c", "32768", "-np", "2", "--reasoning-budget", "0",
-    "--load-mode", "mmap", "--lazy-mode", "on", "-ot", "per_layer_token_embd=CPU",
-    "--sleep-idle-seconds", str(SLEEP_IDLE_SECONDS),
-    "--host", "127.0.0.1", "--port", "8080",
-)
+# The always-on agent's flags, used only with lifecycle.local_model: external (decision 129).
+LLAMA_FLAGS = tuple(flags(8080, sleep_idle=True))
 
 
 class LaunchdError(RuntimeError):
@@ -65,33 +61,31 @@ def find_programs(home: Path) -> Programs:
     return Programs(Path(home), assistant, Path(llama), Path(hindsight) if hindsight else None)
 
 
-def agents(programs: Programs, *, learning: bool = False, duplex: bool = False) -> dict[str, dict[str, Any]]:
-    """Every LaunchAgent, by label. Hindsight's is included only when learning is on, and the live conversation
-    engine's only when ``voice.duplex`` is on."""
+def agents(programs: Programs, *, learning: bool = False, local_model: str = "managed") -> dict[str, dict[str, Any]]:
+    """Every LaunchAgent, by label: Hindsight's only when learning is on, the local model's only when it's external."""
     home, assistant = programs.home, str(programs.assistant)
-    found = {
-        "com.assistant.llama": _agent("llama", [str(programs.llama_server), *LLAMA_FLAGS], home, keep_alive=True),
+    found: dict[str, dict[str, Any]] = {}
+    if local_model == "external":
+        found["com.assistant.llama"] = _agent("llama", [str(programs.llama_server), *LLAMA_FLAGS], home,
+                                              keep_alive=True)
+    found |= {
         "com.assistant.voice": _agent("voice", [assistant, "voice", "--serve"], home, keep_alive=True),
-        "com.assistant.jobs": _agent("jobs", [assistant, "jobs", "run", "--limit", "10"], home,
-                                     calendar=[{"Hour": hour, "Minute": 0} for hour in (10, 14, 18)]),
-        "com.assistant.brief": _agent("brief", [assistant, "brief"], home, calendar=[{"Hour": 8, "Minute": 30}]),
     }
     if learning:
         if programs.hindsight is None:
             raise LaunchdError("Learning is on, but hindsight-api isn't installed; see docs/SETUP.md.")
         found["com.assistant.hindsight"] = _agent("hindsight", [str(programs.hindsight)], home, keep_alive=True,
                                                   env={"HINDSIGHT_API_HOST": "127.0.0.1"})
-    if duplex:
-        found["com.assistant.duplex"] = _agent("duplex", [assistant, "duplex", "serve"], home, keep_alive=True)
     return found
 
 
-def write_agents(programs: Programs, folder: Path, *, learning: bool = False, duplex: bool = False) -> list[Path]:
+def write_agents(programs: Programs, folder: Path, *, learning: bool = False,
+                 local_model: str = "managed") -> list[Path]:
     """Write each agent to ``folder`` (normally ``~/Library/LaunchAgents``), checking each file as it's written."""
     folder.mkdir(parents=True, exist_ok=True)
     (programs.home / "logs").mkdir(parents=True, exist_ok=True)
     written = []
-    for label, plist in agents(programs, learning=learning, duplex=duplex).items():
+    for label, plist in agents(programs, learning=learning, local_model=local_model).items():
         path = folder / f"{label}.plist"
         path.write_bytes(plistlib.dumps(plist, fmt=plistlib.FMT_XML))
         path.chmod(0o644)
@@ -100,6 +94,38 @@ def write_agents(programs: Programs, folder: Path, *, learning: bool = False, du
             raise LaunchdError(f"{path} came out wrong: {'; '.join(problems)}")
         written.append(path)
     return written
+
+
+def stale_llama_agent(folder: Path, local_model: str) -> str:
+    """What to do about an old com.assistant.llama when the lifecycle runs the model; "" when nothing needs doing."""
+    path = folder / "com.assistant.llama.plist"
+    if local_model != "managed" or not path.exists():
+        return ""
+    return ("com.assistant.llama isn't needed any more: Qwen starts and stops the local model itself. Remove it with:\n"
+            "  launchctl bootout gui/$(id -u)/com.assistant.llama\n"
+            f"  rm '{path}'")
+
+
+def app_agent_note(folder: Path) -> str:
+    """With the Qwen app, the app runs the voice server as its own child (Q-APP5), so the agent that runs it should
+    be left out; "" when it isn't loaded from ``folder``."""
+    path = folder / "com.assistant.voice.plist"
+    if not path.exists():
+        return ""
+    return ("If you use the Qwen app (macos/Qwen), it runs the voice server itself, so leave com.assistant.voice out "
+            "(the app uses one that's running, but can't then pass on its microphone and Full Disk Access):\n"
+            "  launchctl bootout gui/$(id -u)/com.assistant.voice\n"
+            f"  rm '{path}'")
+
+
+def retired_agents(folder: Path) -> str:
+    """What to do about the old job-run and brief agents, which Qwen's scheduler replaced; "" when they're gone."""
+    old = [label for label in ("com.assistant.jobs", "com.assistant.brief") if (folder / f"{label}.plist").exists()]
+    if not old:
+        return ""
+    steps = "\n".join(f"  launchctl bootout gui/$(id -u)/{label}\n  rm '{folder / f'{label}.plist'}'" for label in old)
+    return (f"{' and '.join(old)} aren't needed any more: Qwen's own schedules run the job runs and the morning brief "
+            f"(`assistant schedules`). Remove {'it' if len(old) == 1 else 'them'} with:\n{steps}")
 
 
 def check_plist(data: bytes, label: str) -> list[str]:

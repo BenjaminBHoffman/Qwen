@@ -26,6 +26,7 @@ code { font: 0.9em var(--mono); }
 .bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 10px;
        border-bottom: 1px solid var(--line); }
 .name { margin: 0; font-size: 1.05rem; font-weight: 600; }
+.lifestate { color: var(--muted); font-size: 0.85rem; font-weight: 400; }
 .handsfree { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; color: var(--muted);
              cursor: pointer; }
 .handsfree input { width: 22px; height: 22px; margin: 0; accent-color: var(--you); }
@@ -59,6 +60,7 @@ body[data-state="thinking"] .dial .core { background: var(--muted); }
 .quick button, .type button { min-height: 44px; min-width: 88px; padding: 0 18px; border-radius: 22px;
                               border: 1px solid var(--line); background: var(--surface); color: var(--ink);
                               font: 600 1rem var(--ui); cursor: pointer; }
+.quick button.suggested { border: 2px solid var(--voice); }
 .type { display: flex; gap: 8px; width: 100%; }
 .type input { flex: 1; min-width: 0; min-height: 44px; padding: 0 14px; border-radius: 22px;
               border: 1px solid var(--line);

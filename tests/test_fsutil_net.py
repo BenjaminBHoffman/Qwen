@@ -26,9 +26,9 @@ class AtomicWriteTests(TempDirTestCase):
     def test_a_failed_write_keeps_the_old_file_and_leaves_no_temporary_file(self) -> None:
         target = self.tmp / "state.json"
         write_atomic(target, "old")
-        with mock.patch("assistant.core.fsutil.os.replace", side_effect=OSError("disk full")):
-            with self.assertRaises(OSError):
-                write_atomic(target, "new")
+        with (mock.patch("assistant.core.fsutil.os.replace", side_effect=OSError("disk full")),
+              self.assertRaises(OSError)):
+            write_atomic(target, "new")
         self.assertEqual(target.read_text(), "old")
         self.assertEqual([path.name for path in self.tmp.iterdir()], ["state.json"])
 

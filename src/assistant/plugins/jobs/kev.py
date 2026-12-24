@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from ...core.decisions import Decisions, DecisionError, choice_of, noul
+from ...core.decisions import DecisionError, Decisions, choice_of, noul
 from ...core.memory import tokens
 from ...core.modelref import ModelRef
 from .forms import Field, FieldMap

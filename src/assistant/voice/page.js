@@ -15,15 +15,26 @@
   const handsfree = $("handsfree");
   const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-  const ENDPOINT = { calibrateMs: 300, quietMs: 1200, noSpeechMs: 7000, maxMs: 30000, checkMs: 50 };
+  // The end of the owner's turn (Q-CONV1): quiet for 550 ms after a short answer, up to a second after a long request.
+  const ENDPOINT = { calibrateMs: 300, quietMin: 550, quietMax: 1000, quietPerMs: 0.1, noSpeechMs: 7000, maxMs: 30000,
+                     checkMs: 50 };
   const BARGE_IN = { window: 8, needed: 5, kokoro: 0.035, system: 0.08 };
   const MIC = { echoCancellation: true, noiseSuppression: false, autoGainControl: false };
   const INLINE = /\[([^\]]+)\]\(([^)\s]+)\)|\*\*(.+?)\*\*|`([^`]+)`|(https:\/\/[^\s<>()]+)/g;
   const REPORT = /^\/artifacts\/[A-Za-z0-9_][A-Za-z0-9_.-]*\.md$/;
 
+  // Announcements (Q-NOTE): said when the window is free, reported to the Mac, and answered with Got it, or with
+  // Approve and Decline. A link from a notification only opens an approval here; deciding takes a tap.
+  const STALE_MS = 50000;
+  const APPROVAL_MS = 15 * 60 * 1000;
+  const announcements = [];
+  let announcing = false;
+  let awaiting = null;
+
   let state = config.state || {};
   let lastEvent = config.after || 0;
   let spokenLast = false;
+  let turn = null;
   let micUsed = false;
   let speaking = null;
   let listening = null;
@@ -39,6 +50,8 @@
   function idle(text) {
     const fallback = state.speech ? "Tap to talk, or press Space." : "Type below. Speech recognition isn't set up.";
     setMode("idle", text || fallback);
+    updateQuick();
+    if (announcements.length) setTimeout(announceNext, 0);
   }
 
   // Talking to the Mac ---------------------------------------------------------------------------------------------
@@ -167,29 +180,136 @@
 
   function updateQuick() {
     quick.replaceChildren();
-    const labels = state.confirming ? ["Yes", "No"] : state.answering ? ["Skip", "Undo", "Stop"] : [];
+    let labels = state.confirming ? ["Yes", "No"] : state.answering ? ["Skip", "Undo", "Stop"] : [];
+    const choice = !labels.length && awaiting && Date.now() < awaiting.until ? awaiting : null;
+    if (choice) labels = choice.target ? ["Approve", "Decline"] : ["Got it"];
     for (const label of labels) {
       const button = document.createElement("button");
       button.type = "button";
       button.textContent = label;
-      button.addEventListener("click", () => send(label));
+      if (choice && choice.suggested === label.toLowerCase()) button.className = "suggested";
+      button.addEventListener("click", () => (choice ? answer(choice, label) : send(label)));
       quick.append(button);
     }
     quick.hidden = labels.length === 0;
   }
 
+  function answer(choice, label) {
+    awaiting = null;
+    updateQuick();
+    if (label === "Got it") {
+      report(choice.id, "ack");
+      return;
+    }
+    decide(choice.target, label === "Approve");
+  }
+
+  async function decide(target, yes) {
+    interrupt();
+    if (listening) listening.cancel();
+    setMode("thinking", "One moment…");
+    try {
+      await present(await postJson("/api/decide", { target, answer: yes ? "approve" : "decline" }));
+    } catch (error) {
+      failed(error);
+    }
+  }
+
+  // What the window did with an announcement: said it ("spoken"), will say it when free ("pending"), or Got it.
+  function report(id, what, seconds = 0) {
+    postJson("/api/heard", { id, state: what, seconds: Math.round(seconds * 10) / 10 }).catch(() => {});
+  }
+
   // The conversation ------------------------------------------------------------------------------------------------
   async function send(text) {
-    stopSpeaking();
+    if (awaiting && !awaiting.target) awaiting = null;
+    interrupt();
     if (listening) listening.cancel();
     spokenLast = false;
     addLine("you", text);
     setMode("thinking", "Thinking…");
+    await converse("/api/say", JSON.stringify({ text }), "application/json");
+  }
+
+  // Stops what Qwen is saying and the turn behind it: the Mac stops its model when the answer is abandoned (Q-CONV6).
+  function interrupt() {
+    stopSpeaking();
+    if (turn) turn.abort();
+  }
+
+  // One turn: asks for the answer as it's ready, and says each sentence as it comes (Q-CONV1); an older Mac's single
+  // JSON answer is understood too.
+  async function converse(path, body, type) {
+    const controller = new AbortController();
+    turn = controller;
     try {
-      await present(await postJson("/api/say", { text }));
+      const response = await api(path, { method: "POST", body, signal: controller.signal,
+                                         headers: { "Content-Type": type, Accept: "text/event-stream" } });
+      if (!response.ok) throw await macError(response);
+      if ((response.headers.get("Content-Type") || "").startsWith("text/event-stream")) {
+        await streamed(response.body.getReader());
+      } else {
+        const result = await response.json();
+        if (result.heard) addLine("you", result.heard);
+        await present(result);
+      }
     } catch (error) {
-      failed(error);
+      if (!(error && error.name === "AbortError")) failed(error);
+    } finally {
+      if (turn === controller) turn = null;
     }
+  }
+
+  async function streamed(reader) {
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let speech = null;
+    let line = null;
+    let followUp = false;
+    const say = (words) => {
+      if (!config.speak || !words) return;
+      if (!speech) speech = startSpeech(() => turn && turn.abort());
+      for (const part of sentences(words)) speech.add(part);
+    };
+    const handle = (event) => {
+      if (event.type === "heard") {
+        addLine("you", event.text);
+      } else if (event.type === "say") {
+        if (line) line.querySelector(".say").textContent += ` ${event.text}`;
+        else line = addLine("assistant", event.text);
+        say(event.text);
+      } else if (event.type === "reply") {
+        line = null;
+        addLine("assistant", event.say, event.show);
+        say(event.say);
+        followUp = event.follow_up;
+      } else if (event.type === "done") {
+        state = event.state || state;
+        followUp = followUp || event.follow_up;
+        updateQuick();
+      }
+    };
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let cut;
+      while ((cut = buffer.indexOf("\n\n")) >= 0) {
+        const data = buffer.slice(0, cut).split("\n").filter((row) => row.startsWith("data:"))
+          .map((row) => row.slice(5).trim()).join("");
+        buffer = buffer.slice(cut + 2);
+        if (data) handle(JSON.parse(data));
+      }
+    }
+    if (speech) {
+      speech.end();
+      if (await speech.done) return;
+    }
+    if (followUp && spokenLast && config.follow_up && state.speech) {
+      listen(config.follow_up_seconds * 1000);
+      return;
+    }
+    idle();
   }
 
   async function present(result) {
@@ -224,40 +344,93 @@
   }
 
   // Speaks ``text``; resolves to true when the owner talked over it (and listening has started).
-  async function speak(text) {
+  function speak(text) {
+    const speech = startSpeech();
+    for (const part of sentences(text)) speech.add(part);
+    speech.end();
+    return speech.done;
+  }
+
+  // Says sentences as they're added (Q-CONV1): each one's voice is fetched in turn, one ahead of what's playing, and
+  // the first plays as soon as it's ready. ``done`` resolves to true when the owner talked over it (and listening
+  // has started); ``onInterrupt`` lets the turn behind it stop too.
+  function startSpeech(onInterrupt) {
     stopSpeaking();
-    const parts = sentences(text);
     const session = { stopped: false, interrupted: false, finish: null };
-    speaking = { session, stop: () => { session.stopped = true; halt(session); } };
-    setMode("speaking", "Speaking. Talk over it, or press Esc, to stop.");
-    const monitor = config.barge_in && micUsed && state.speech
-      ? await watchForSpeech(() => { session.interrupted = true; session.stopped = true; halt(session); })
-      : null;
-    try {
-      let next = state.tts && !session.stopped ? fetchVoice(parts[0]) : null;
-      for (let index = 0; index < parts.length && !session.stopped; index += 1) {
-        const pending = next;
-        next = state.tts && index + 1 < parts.length ? fetchVoice(parts[index + 1]) : null;
-        const clip = pending ? await pending : null;
-        if (session.stopped) {
-          if (clip) URL.revokeObjectURL(clip);
-          break;
-        }
-        if (clip) {
-          if (monitor) monitor.threshold = BARGE_IN.kokoro;
-          await playClip(clip, session);
-        } else {
-          if (monitor) monitor.threshold = BARGE_IN.system;
-          await speakWithSystem(parts[index], session);
-        }
+    const items = [];
+    let ended = false;
+    let more = null;
+    const wake = () => {
+      if (more) more();
+      more = null;
+    };
+    // Voices are asked for one after another, in order (each once the one before has arrived), so the Mac voices
+    // them in the order they're said; the next is on its way while one plays.
+    let fetching = Promise.resolve(null);
+    const prefetch = () => {
+      for (const item of items.slice(0, 2)) {
+        if (!state.tts || item.clip) continue;
+        item.clip = fetching.then(() => fetchVoice(item.text));
+        fetching = item.clip.catch(() => null);
       }
-      if (next) next.then((clip) => clip && URL.revokeObjectURL(clip));
-    } finally {
-      if (monitor) monitor.stop();
-      if (speaking && speaking.session === session) speaking = null;
-    }
-    if (session.interrupted) listen(ENDPOINT.noSpeechMs);
-    return session.interrupted;
+    };
+    speaking = { session, stop: () => { session.stopped = true; halt(session); wake(); } };
+    setMode("speaking", "Speaking. Talk over it, or press Esc, to stop.");
+    const watching = config.barge_in && micUsed && state.speech
+      ? watchForSpeech(() => {
+        session.interrupted = true;
+        session.stopped = true;
+        halt(session);
+        wake();
+        if (onInterrupt) onInterrupt();
+      })
+      : Promise.resolve(null);
+    const done = (async () => {
+      const monitor = await watching;
+      try {
+        while (!session.stopped) {
+          if (!items.length) {
+            if (ended) break;
+            await new Promise((resolve) => { more = resolve; });
+            continue;
+          }
+          prefetch();
+          const item = items.shift();
+          prefetch();
+          const clip = item.clip ? await item.clip : null;
+          if (session.stopped) {
+            if (clip) URL.revokeObjectURL(clip);
+            break;
+          }
+          if (clip) {
+            if (monitor) monitor.threshold = BARGE_IN.kokoro;
+            await playClip(clip, session);
+          } else {
+            if (monitor) monitor.threshold = BARGE_IN.system;
+            await speakWithSystem(item.text, session);
+          }
+        }
+        for (const item of items) if (item.clip) item.clip.then((clip) => clip && URL.revokeObjectURL(clip));
+      } finally {
+        if (monitor) monitor.stop();
+        if (speaking && speaking.session === session) speaking = null;
+      }
+      if (session.interrupted) listen(ENDPOINT.noSpeechMs);
+      return session.interrupted;
+    })();
+    return {
+      add: (sentence) => {
+        if (session.stopped) return;
+        items.push({ text: sentence, clip: null });
+        prefetch();
+        wake();
+      },
+      end: () => {
+        ended = true;
+        wake();
+      },
+      done,
+    };
   }
 
   async function fetchVoice(sentence) {
@@ -435,6 +608,7 @@
     let noise = 0;
     let samples = 0;
     let heard = false;
+    let firstLoud = 0;
     let lastLoud = 0;
     let finished = false;
     const finish = (keep, note) => {
@@ -465,10 +639,12 @@
       }
       const threshold = Math.max(0.02, (samples ? noise / samples : 0) * 3);
       if (value > threshold) {
+        if (!heard) firstLoud = now;
         heard = true;
         lastLoud = now;
       }
-      if (heard && now - lastLoud >= ENDPOINT.quietMs) finish(true);
+      const quietMs = Math.min(ENDPOINT.quietMax, ENDPOINT.quietMin + (lastLoud - firstLoud) * ENDPOINT.quietPerMs);
+      if (heard && now - lastLoud >= quietMs) finish(true);
       else if (!heard && elapsed - ENDPOINT.calibrateMs >= noSpeechMs) finish(false, "I didn't hear anything.");
       else if (elapsed >= ENDPOINT.maxMs) finish(heard);
     }, ENDPOINT.checkMs);
@@ -476,19 +652,10 @@
   }
 
   async function upload(blob) {
+    if (awaiting && !awaiting.target) awaiting = null;
     spokenLast = true;
     setMode("thinking", "Thinking…");
-    try {
-      const response = await api("/api/audio", {
-        method: "POST", headers: { "Content-Type": blob.type || "application/octet-stream" }, body: blob,
-      });
-      if (!response.ok) throw await macError(response);
-      const result = await response.json();
-      if (result.heard) addLine("you", result.heard);
-      await present(result);
-    } catch (error) {
-      failed(error);
-    }
+    await converse("/api/audio", blob, blob.type || "application/octet-stream");
   }
 
   function talk() {
@@ -496,7 +663,12 @@
       listening.done();
       return;
     }
-    stopSpeaking();
+    if (config.lifecycle) {
+      // Waking as the owner starts talking lets the models load while they speak (Q-LIFE2).
+      api("/api/lifecycle", { method: "POST", headers: { "Content-Type": "application/json" },
+                              body: JSON.stringify({ action: "wake" }) }).catch(() => {});
+    }
+    interrupt();
     listen();
   }
 
@@ -575,7 +747,84 @@
     tone.stop(now + 0.3);
   }
 
-  // News from the Mac: finished tasks, notifications, the brief. Only events after the window opened are shown.
+  // News from the Mac: finished tasks, approvals, reminders, the brief. Only events after the window opened are shown.
+  // An event for the Mac (the wake phrase heard there) makes only the Mac's own window speak and listen; one the Mac
+  // says to keep quiet (quiet hours, Focus) is only shown, and so is one the Mac app says itself (event.app), in the
+  // Mac's own window: other devices' windows still say it.
+  const onTheMac = ["127.0.0.1", "localhost"].includes(location.hostname);
+
+  function free() {
+    return !speaking && !listening && !announcing && document.body.dataset.state === "idle";
+  }
+
+  function queueAnnouncement(event) {
+    event.received = performance.now();
+    if (event.kind && (!free() || announcements.length)) report(event.id, "pending");
+    announcements.push(event);
+  }
+
+  async function announceNext() {
+    if (!free() || !announcements.length) return;
+    const event = announcements.shift();
+    announcing = true;
+    try {
+      if (performance.now() - event.received > STALE_MS) addLine("assistant", event.say, event.show);
+      else await announce(event);
+    } finally {
+      announcing = false;
+    }
+    if (announcements.length) setTimeout(announceNext, 0);
+  }
+
+  // Says an announcement, tells the Mac it was said, and listens for an answer where the microphone is in use here.
+  async function announce(event) {
+    addLine("assistant", event.say, event.show);
+    if (event.kind) {
+      const wait = event.kind === "approval" ? APPROVAL_MS : ((event.listen || 0) + 40) * 1000;
+      awaiting = { id: event.id, target: event.kind === "approval" ? event.target || "" : "", until: Date.now() + wait };
+      updateQuick();
+    }
+    let interrupted = false;
+    if (config.speak && event.say) {
+      const started = performance.now();
+      interrupted = await speak(event.say);
+      if (event.kind) report(event.id, "spoken", (performance.now() - started) / 1000);
+    }
+    if (interrupted) return;
+    if (event.follow_up && state.speech) {
+      listen(config.follow_up_seconds * 1000);
+      return;
+    }
+    if (event.listen && micUsed && state.speech) {
+      listen(event.listen * 1000);
+      return;
+    }
+    idle();
+  }
+
+  // A notification's link (?approval=3&answer=approve) shows that approval here, to be answered with a tap.
+  async function openApproval() {
+    const params = new URLSearchParams(location.search);
+    const target = (params.get("approval") || "").trim().toLowerCase();
+    if (!target) return;
+    const suggested = ["approve", "decline"].includes(params.get("answer")) ? params.get("answer") : "";
+    history.replaceState(null, "", location.pathname);
+    try {
+      const response = await api("/api/approvals");
+      if (!response.ok) throw await macError(response);
+      const found = ((await response.json()).approvals || []).find((item) => item.target === target);
+      if (!found) {
+        addLine("assistant", "That isn't waiting for your approval any more.");
+        return;
+      }
+      addLine("assistant", `Waiting for your approval: ${found.summary}.`, found.why || "");
+      awaiting = { id: 0, target, until: Date.now() + APPROVAL_MS, suggested };
+      updateQuick();
+    } catch (error) {
+      failed(error);
+    }
+  }
+
   async function poll() {
     if (!polling) return;
     try {
@@ -587,109 +836,24 @@
       }
       if (response.ok) {
         const data = await response.json();
+        if (data.lifecycle) {
+          const label = $("lifestate");
+          label.textContent = data.lifecycle;
+          label.hidden = false;
+        }
         for (const event of data.events) {
           lastEvent = Math.max(lastEvent, event.id);
-          if (!speaking && !listening && document.body.dataset.state === "idle") await present({ replies: [event] });
+          const here = event.where !== "mac" || onTheMac;
+          const theAppSaysIt = onTheMac && event.app;
+          if (here && event.speak !== false && !theAppSaysIt) queueAnnouncement(event);
           else addLine("assistant", event.say, event.show);
         }
+        announceNext();
       }
     } catch {
       // The Mac may be asleep or restarting; the next poll tries again.
     }
     setTimeout(poll, 2000);
-  }
-
-  // Live conversation: the microphone streams to the Mac, and PersonaPlex answers while you speak. Actions are
-  // handed to the assistant on the Mac, which takes the floor, answers, and hands it back.
-  let live = null;
-
-  async function startLive() {
-    if (live) return;
-    stopSpeaking();
-    if (listening) listening.cancel();
-    if (handsFree) {
-      $("handsfree").checked = false;
-      handsFree.stop();
-      handsFree = null;
-    }
-    setMode("thinking", "Starting the conversation…");
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
-      });
-      const context = new AudioContext({ sampleRate: 24000 });
-      await context.audioWorklet.addModule("/duplex-worklet.js");
-      const capture = new AudioWorkletNode(context, "duplex-capture");
-      const player = new AudioWorkletNode(context, "duplex-player", { outputChannelCount: [1] });
-      context.createMediaStreamSource(stream).connect(capture);
-      player.connect(context.destination);
-      const scheme = location.protocol === "https:" ? "wss://" : "ws://";
-      const socket = new WebSocket(scheme + location.host + "/api/duplex", ["assistant", config.token]);
-      socket.binaryType = "arraybuffer";
-      live = { stream, context, socket, player, started: false, line: null };
-      capture.port.onmessage = (event) => {
-        if (live && live.started && socket.readyState === WebSocket.OPEN) socket.send(event.data);
-      };
-      socket.onmessage = (event) => liveMessage(event.data);
-      socket.onclose = () => stopLive(false);
-    } catch (error) {
-      addLine("assistant", "Live conversation couldn't start.", String((error && error.message) || error));
-      stopLive(false);
-    }
-  }
-
-  function liveMessage(data) {
-    if (!live) return;
-    if (data instanceof ArrayBuffer) {
-      live.player.port.postMessage(data, [data]);
-      return;
-    }
-    const message = JSON.parse(data);
-    if (message.type === "loading") {
-      setMode("thinking", `Getting ${message.persona || "the conversation"} ready…`);
-    } else if (message.type === "started") {
-      live.started = true;
-      setMode("listening", "Live: just talk.");
-    } else if (message.type === "text") {
-      if (!live.line) live.line = addLine("assistant", "");
-      live.line.querySelector(".say").textContent += message.delta;
-    } else if (message.type === "hold") {
-      live.player.port.postMessage({ clear: true });
-      live.line = null;
-    } else if (message.type === "handoff") {
-      addLine("you", message.heard);
-      for (const reply of message.replies) addLine("assistant", reply.say, reply.show);
-      if (!message.voiced && "speechSynthesis" in window) {
-        for (const reply of message.replies) speechSynthesis.speak(new SpeechSynthesisUtterance(reply.say));
-      }
-    } else if (message.type === "resume") {
-      live.line = null;
-    } else if (message.type === "notice" || message.type === "error") {
-      addLine("assistant", message.message);
-    } else if (message.type === "ended") {
-      stopLive(false);
-    }
-  }
-
-  function stopLive(tell = true) {
-    if (!live) return;
-    const ending = live;
-    live = null;
-    if (tell && ending.socket.readyState === WebSocket.OPEN) ending.socket.send(JSON.stringify({ type: "stop" }));
-    try {
-      ending.socket.close();
-    } catch {
-      // already closed
-    }
-    ending.stream.getTracks().forEach((track) => track.stop());
-    ending.context.close();
-    $("converse").checked = false;
-    idle();
-  }
-
-  if (config.duplex) {
-    $("converselabel").hidden = false;
-    $("converse").addEventListener("change", (event) => (event.target.checked ? startLive() : stopLive()));
   }
 
   dial.addEventListener("click", talk);
@@ -706,7 +870,7 @@
   });
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
-      stopSpeaking();
+      interrupt();
       if (listening) listening.cancel();
       return;
     }
@@ -718,5 +882,6 @@
   });
   updateQuick();
   idle();
+  openApproval();
   setTimeout(poll, 2000);
 })();

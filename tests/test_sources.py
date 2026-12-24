@@ -96,7 +96,7 @@ class MessagesTests(TempDirTestCase):
                        "handle_id INTEGER, is_from_me INTEGER)")
             db.execute("INSERT INTO handle VALUES (1, '+15550100000'), (2, '22395')")
             stamp = lambda when: int((when - APPLE_EPOCH).total_seconds() * 1e9)  # noqa: E731
-            text = "Your Workday code is 248135".encode()
+            text = b"Your Workday code is 248135"
             blob = (b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01@\x84\x84\x84\x12NSAttributedString\x00"
                     b"\x84\x84\x08NSObject\x00\x85\x92\x84\x84\x84\x08NSString\x01\x94\x84\x01+"
                     + bytes([len(text)]) + text)

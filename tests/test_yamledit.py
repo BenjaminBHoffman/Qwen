@@ -7,7 +7,7 @@ import unittest
 
 import yaml
 
-from assistant.core.yamledit import YamlEditError, set_scalar, set_scalar_text
+from assistant.core.yamledit import YamlEditError, set_scalar, set_scalar_text, set_value, set_value_text
 from tests.helpers import TempDirTestCase
 
 SAMPLE = """\
@@ -100,3 +100,42 @@ class FileTests(TempDirTestCase):
         inode = path.stat().st_ino
         set_scalar(path, ["remote", "enabled"], True)
         self.assertEqual(path.stat().st_ino, inode)
+
+
+class SetValueTests(TempDirTestCase):
+    """Lists of single values, written on one line (the Mac app's settings and capabilities, Q7)."""
+
+    TEXT = "plugins: [jobs, research]   # capabilities\ngate:\n  ask: []   # always ask\n  confidence: 0.7\n"
+
+    def test_a_one_line_list_is_rewritten_in_place_with_its_comment(self) -> None:
+        self.assertEqual(set_value_text(self.TEXT, ["plugins"], ["jobs", "weather"]),
+                         self.TEXT.replace("[jobs, research]", "[jobs, weather]"))
+        out = set_value_text(self.TEXT, ["gate", "ask"], ["message.send", "web.submit"])
+        self.assertEqual(out, self.TEXT.replace("ask: []", "ask: [message.send, web.submit]"))
+        self.assertEqual(yaml.safe_load(out)["gate"], {"ask": ["message.send", "web.submit"], "confidence": 0.7})
+
+    def test_a_single_value_can_become_a_list_and_strings_keep_their_meaning(self) -> None:
+        out = set_value_text("brain:\n  model: local/qwen4   # the brain\n", ["brain", "model"],
+                             ["local/qwen4", "yes", "08"])
+        self.assertEqual(yaml.safe_load(out)["brain"]["model"], ["local/qwen4", "yes", "08"])
+        self.assertIn("# the brain", out)
+        self.assertEqual(yaml.safe_load(set_value_text("a: 1\n", ["b"], []))["b"], [], "and a new key is appended")
+
+    def test_a_list_of_dash_lines_is_refused_and_says_what_to_do(self) -> None:
+        with self.assertRaises(YamlEditError) as caught:
+            set_value_text(SAMPLE, ["plugins"], ["jobs"])
+        self.assertIn("on one line", str(caught.exception))
+
+    def test_only_single_values_go_in_a_list_and_set_scalar_still_refuses_lists(self) -> None:
+        with self.assertRaises(TypeError):
+            set_value_text(SAMPLE, ["name"], [{"nested": 1}])  # type: ignore[list-item]
+        with self.assertRaises(TypeError):
+            set_scalar_text(SAMPLE, ["name"], ["x"])  # type: ignore[arg-type]
+
+    def test_the_file_is_written_atomically_keeping_its_permissions(self) -> None:
+        path = self.tmp / "assistant.yaml"
+        path.write_text(self.TEXT, encoding="utf-8")
+        path.chmod(0o640)
+        set_value(path, ["plugins"], ["weather"])
+        self.assertEqual(yaml.safe_load(path.read_text(encoding="utf-8"))["plugins"], ["weather"])
+        self.assertEqual(path.stat().st_mode & 0o777, 0o640)

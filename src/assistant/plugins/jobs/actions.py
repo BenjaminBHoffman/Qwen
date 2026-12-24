@@ -30,11 +30,11 @@ SKIP = frozenset({"skip", "skip it", "next", "pass", "skip this one"})
 UNDO = frozenset({"undo", "go back", "back", "undo that"})
 YES = frozenset({"yes", "yeah", "yep", "sure", "i agree", "agree", "true", "checked", "check it"})
 NO = frozenset({"no", "nope", "false", "don't", "do not", "unchecked"})
-_UNITS = {word: value for value, word in enumerate(
-    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen "
-    "eighteen nineteen".split())}
-_TENS = {word: value * 10 for value, word in enumerate("twenty thirty forty fifty sixty seventy eighty ninety".split(),
-                                                         start=2)}
+_UNITS = {word: value for value, word in enumerate([
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+    "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"])}
+_TENS = {word: value * 10 for value, word in enumerate(
+    ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"], start=2)}
 _TENS_WORDS, _DIGIT_WORDS, _UNIT_WORDS = "|".join(_TENS), "|".join(list(_UNITS)[1:10]), "|".join(_UNITS)
 _NUMBER_WORDS = re.compile(rf"\b(?:({_TENS_WORDS})(?:[\s-]({_DIGIT_WORDS}))?|({_UNIT_WORDS}))\b", re.IGNORECASE)
 

@@ -110,7 +110,7 @@ class Review:
         place: Where = where or default[0]
         target = name or (default[1] if place == default[0] or place == "company" else "")
         if place == "profile":
-            if not target or default[0] != "profile" and not name:
+            if not target or (default[0] != "profile" and not name):
                 raise ReviewError("Choose the profile field to keep this answer in.")
             set_scalar(self.paths.profile, target.split("."), value)
             self.cache.put(self._field(question), "profile", target)

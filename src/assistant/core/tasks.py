@@ -12,6 +12,8 @@ Guarantees:
   telemetry tag travel with it, even when it starts later on another task's worker thread (NFR-7.4).
 - A failing task never stops the runner. Running out of credit or hitting a plan limit says so plainly; any other
   error says the task failed, with the error (scrubbed of secrets) on screen. The next waiting task always starts.
+- ``around``, when set (the voice server sets the lifecycle's ``work``), wraps each task's work, so Qwen is
+  working while it runs, and heavy work waits for power when it must (Q-LIFE4).
 - ``on_done`` is called once per task, outside the runner's lock; if it raises, that is logged and the queue carries
   on.
 
@@ -24,9 +26,10 @@ import logging
 import threading
 from collections import deque
 from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from .actionlog import carry_context
 from .llm import PlanLimitReached
@@ -70,11 +73,13 @@ class TaskRunner:
         on_done: Callable[[str, Reply], None] | None = None,
         keep_finished: int = 10,
         clock: Callable[[], datetime] | None = None,
+        around: Callable[[str], AbstractContextManager[Any]] | None = None,
     ) -> None:
         if max_parallel < 1:
             raise ValueError("tasks.max_parallel must be at least 1.")
         self._max = max_parallel
         self._on_done = on_done
+        self.around = around
         self._clock = clock or (lambda: datetime.now().astimezone())
         self._cond = threading.Condition()
         self._running: list[_Entry] = []
@@ -137,7 +142,8 @@ class TaskRunner:
     def _work(self, entry: _Entry) -> None:
         state: State
         try:
-            outcome = entry.work()
+            with self.around(entry.name) if self.around is not None else nullcontext():
+                outcome = entry.work()
             reply = outcome if isinstance(outcome, Reply) else Reply(str(outcome))
             state = "done"
         except PlanLimitReached as exc:

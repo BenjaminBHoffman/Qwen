@@ -84,7 +84,7 @@ class ResearchPlugin(Plugin):
 
     def actions(self) -> list[Action]:
         return [
-            Action("look_up", "Look something up on the web", slots=("question",), run=self._look_up,
+            Action("look_up", "Look something up on the web", lookup=True, slots=("question",), run=self._look_up,
                    quick=(r"(?:please )?(?:look up|search the web for|find out)\s+(?P<question>.+)",
                           r"what'?s the latest on\s+(?P<question>.+)")),
             Action("research", "Research a topic in depth and write a report", slots=("topic",), run=self._research,

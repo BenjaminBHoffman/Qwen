@@ -1,0 +1,73 @@
+{
+  "actions": [],
+  "approvals": [
+    {
+      "summary": "text Sam that I'm running late",
+      "target": "task 2",
+      "why": "Send it to Sam?"
+    }
+  ],
+  "schedules": [
+    {
+      "builtin": false,
+      "id": 1,
+      "last": "",
+      "next": "2026-12-23T08:30:00+00:00",
+      "on": true,
+      "said": "every day at 8:30 AM",
+      "title": "the morning brief"
+    }
+  ],
+  "tasks": [
+    {
+      "created": "2026-12-23T07:16:26+00:00",
+      "deferred": false,
+      "goal": "research standing desks under $600",
+      "id": 1,
+      "late": "",
+      "note": "",
+      "priority": 0,
+      "progress": "0 of 1 step",
+      "question": "",
+      "requested": "",
+      "say": "",
+      "show": "",
+      "status": "running",
+      "steps": [
+        {
+          "action": "phone.read",
+          "say": "",
+          "status": "pending",
+          "why": "see the options"
+        }
+      ],
+      "title": "research standing desks under $600",
+      "updated": "2026-12-23T07:16:26+00:00"
+    },
+    {
+      "created": "2026-12-23T07:16:26+00:00",
+      "deferred": false,
+      "goal": "text Sam that I'm running late",
+      "id": 2,
+      "late": "",
+      "note": "",
+      "priority": 0,
+      "progress": "0 of 1 step",
+      "question": "Send it to Sam?",
+      "requested": "",
+      "say": "",
+      "show": "",
+      "status": "waiting",
+      "steps": [
+        {
+          "action": "phone.send",
+          "say": "",
+          "status": "pending",
+          "why": ""
+        }
+      ],
+      "title": "text Sam that I'm running late",
+      "updated": "2026-12-23T07:16:26+00:00"
+    }
+  ]
+}

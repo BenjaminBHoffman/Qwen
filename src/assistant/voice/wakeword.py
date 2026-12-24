@@ -1,4 +1,9 @@
-"""Hands-free wake word (FR-A7): openWakeWord, on the Mac.
+"""The wake word (FR-A7, Q-WAKE1): openWakeWord, on the Mac.
+
+``voice.wake_word`` names the model: ``qwen_wake_up`` once it's trained here (``assistant wakeword train`` writes
+``data/wakewords/qwen_wake_up.onnx`` in the home folder, decision 134), or one of openWakeWord's pre-trained phrases
+such as ``hey_jarvis``. openWakeWord loads a model file by its path and names its score after the file (verified in
+its model.py).
 
 Verified against openWakeWord's documentation: ``Model(wakeword_models=["hey_jarvis"], inference_framework="onnx")``
 after a one-time ``openwakeword.utils.download_models()``; ``predict(frame)`` takes 16 kHz 16-bit audio (80 ms frames,
@@ -17,30 +22,55 @@ import logging
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from .speech import _Background
+
+if TYPE_CHECKING:
+    from ..core.settings import Home
 
 log = logging.getLogger(__name__)
 FRAME = 1280
 SESSIONS = 4
+PHRASE = "Qwen wake up"
+MODEL_NAME = "qwen_wake_up"
+PACKAGED = Path(__file__).resolve().parent / "wakewords"
+TRAINED = frozenset({MODEL_NAME})
+
+
+def model_target(name: str, home: Home | None = None) -> str | None:
+    """What openWakeWord loads for ``voice.wake_word``: a trained model's file (the home folder's
+    ``data/wakewords``, then this package's), else a pre-trained model's name; ``None`` for a model that has to be
+    trained here and isn't yet."""
+    slug = name.strip().lower().replace(" ", "_")
+    for folder in ([home.data / "wakewords"] if home is not None else []) + [PACKAGED]:
+        path = folder / f"{slug}.onnx"
+        if path.is_file():
+            return str(path)
+    return None if slug in TRAINED else slug
+
+
+def detector(target: str) -> Any:
+    """An openWakeWord detector for a model file or a pre-trained model's name (``predict`` and ``reset``)."""
+    import openwakeword  # type: ignore[import-not-found]
+    from openwakeword.model import Model  # type: ignore[import-not-found]
+
+    openwakeword.utils.download_models()
+    return Model(wakeword_models=[target], inference_framework="onnx")
 
 
 class WakeWord(_Background):
     name = "openWakeWord"
 
-    def __init__(self, phrase: str, *, threshold: float = 0.5, factory: Callable[[], Any] | None = None) -> None:
+    def __init__(self, phrase: str, *, threshold: float = 0.5, factory: Callable[[], Any] | None = None,
+                 target: str | None = None) -> None:
         self.phrase = phrase.strip().lower().replace(" ", "_")
         self.threshold = threshold
+        self.target = target or self.phrase
 
         def make() -> Any:
-            if factory is not None:
-                return factory()
-            import openwakeword  # type: ignore[import-not-found]
-            from openwakeword.model import Model  # type: ignore[import-not-found]
-
-            openwakeword.utils.download_models()
-            return Model(wakeword_models=[self.phrase], inference_framework="onnx")
+            return factory() if factory is not None else detector(self.target)
 
         self._make = make
         super().__init__(make)
@@ -79,8 +109,14 @@ class WakeWord(_Background):
             return detector
 
 
-def choose(phrase: str | None, *, threshold: float, installed: Callable[[str], bool] | None = None) -> WakeWord | None:
+def choose(phrase: str | None, *, threshold: float, installed: Callable[[str], bool] | None = None,
+           home: Home | None = None) -> WakeWord | None:
     have = installed or (lambda module: importlib.util.find_spec(module) is not None)
-    if phrase and have("openwakeword"):
-        return WakeWord(phrase, threshold=threshold)
-    return None
+    if not phrase or not have("openwakeword"):
+        return None
+    target = model_target(phrase, home)
+    if target is None:
+        log.warning("The \"%s\" model isn't trained yet; run `assistant wakeword clips`, then `assistant wakeword "
+                    "train`.", phrase)
+        return None
+    return WakeWord(phrase, threshold=threshold, target=target)

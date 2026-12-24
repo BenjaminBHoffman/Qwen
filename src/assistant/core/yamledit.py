@@ -15,15 +15,19 @@ Guarantees:
 - Values are rendered by PyYAML's own quoting rules, so a string such as "yes", "null", or "08" stays a string.
 
 Limits (each refused with a plain message, never guessed at): keys inside lists, flow collections (``{a: 1}``),
-anchors, aliases, and tags on the target value.
+anchors, aliases, and tags on the target value. ``set_value`` also writes a list of single values, on one line in
+flow style (``plugins: [jobs, weather]``), in place of a value or a one-line list; a list written as ``- item`` lines
+is refused, since rewriting it would change the file's layout.
 """
 
 from __future__ import annotations
 
 import copy
+import itertools
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +36,7 @@ import yaml
 from .fsutil import write_atomic
 
 Scalar = str | int | float | bool | None
+Value = Scalar | list[str | int | float | bool]
 
 _PLAIN_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_ -]*$")
 _RESERVED = frozenset({"yes", "no", "on", "off", "true", "false", "null", "y", "n", "~"})
@@ -43,9 +48,16 @@ class YamlEditError(ValueError):
 
 def set_scalar(path: Path, keys: Sequence[str], value: Scalar) -> None:
     """Set ``keys`` (a path such as ``["voice", "port"]``) to ``value`` in the YAML file at ``path``."""
+    if value is not None and not isinstance(value, str | int | float | bool):
+        raise TypeError(f"set_scalar sets single values; got {type(value).__name__}.")
+    set_value(path, keys, value)
+
+
+def set_value(path: Path, keys: Sequence[str], value: Value) -> None:
+    """``set_scalar``, or a list of single values written on one line (see the module)."""
     path = Path(path)
     text = path.read_text(encoding="utf-8") if path.exists() else ""
-    updated = set_scalar_text(text, keys, value, where=str(path))
+    updated = set_value_text(text, keys, value, where=str(path))
     if updated != text:
         mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
         write_atomic(path, updated, mode=mode)
@@ -53,10 +65,20 @@ def set_scalar(path: Path, keys: Sequence[str], value: Scalar) -> None:
 
 def set_scalar_text(text: str, keys: Sequence[str], value: Scalar, *, where: str = "the YAML text") -> str:
     """Return ``text`` with one value changed; see the module docstring for the guarantees."""
-    if not keys or not all(isinstance(key, str) and key for key in keys):
-        raise TypeError("keys must be a non-empty list of non-empty strings.")
     if value is not None and not isinstance(value, str | int | float | bool):
         raise TypeError(f"set_scalar sets single values; got {type(value).__name__}.")
+    return set_value_text(text, keys, value, where=where)
+
+
+def set_value_text(text: str, keys: Sequence[str], value: Value, *, where: str = "the YAML text") -> str:
+    """``set_scalar_text``, or a list of single values written on one line (see the module)."""
+    if not keys or not all(isinstance(key, str) and key for key in keys):
+        raise TypeError("keys must be a non-empty list of non-empty strings.")
+    listed = isinstance(value, list)
+    if listed and not all(isinstance(item, str | int | float | bool) for item in value):  # type: ignore[union-attr]
+        raise TypeError("A list may hold only single values.")
+    if not listed and value is not None and not isinstance(value, str | int | float | bool):
+        raise TypeError(f"set_value sets single values or lists of them; got {type(value).__name__}.")
     dotted = ".".join(keys)
     before = _load(text, where)
     lines = text.splitlines(keepends=True)
@@ -74,9 +96,12 @@ def set_scalar_text(text: str, keys: Sequence[str], value: Scalar, *, where: str
             lines[at:at] = _new_lines(keys[depth:], indent, step, rendered)
             break
         stop = _block_end(lines, index + 1, end, child_indent)
-        inline = _value_text(lines[index], where, dotted)
+        inline = _value_text(lines[index], where, dotted, flow=listed and depth == len(keys) - 1)
         if depth == len(keys) - 1:
             if not inline and _has_children(lines, index + 1, stop):
+                if listed:
+                    raise YamlEditError(f"'{dotted}' in {where} is written as \"- item\" lines; write it on one line "
+                                        f"instead (such as {dotted.split('.')[-1]}: [a, b]), then try again.")
                 raise YamlEditError(f"'{dotted}' in {where} holds a section or a list, not a single value.")
             remove_to = stop if inline.startswith(("|", ">")) else index + 1
             lines[index:remove_to] = [_replace_value(lines[index], rendered)]
@@ -104,7 +129,7 @@ def _load(text: str, where: str) -> dict[str, Any]:
     return data
 
 
-def _assign(data: dict[str, Any], keys: Sequence[str], value: Scalar, where: str) -> None:
+def _assign(data: dict[str, Any], keys: Sequence[str], value: Value, where: str) -> None:
     for key in keys[:-1]:
         if data.get(key) is None:
             data[key] = {}
@@ -114,7 +139,9 @@ def _assign(data: dict[str, Any], keys: Sequence[str], value: Scalar, where: str
     data[keys[-1]] = value
 
 
-def _render(value: Scalar) -> str:
+def _render(value: Value) -> str:
+    if isinstance(value, list) and any(isinstance(item, str) and ("\n" in item or "\r" in item) for item in value):
+        return json.dumps(value, ensure_ascii=False)
     if isinstance(value, str) and ("\n" in value or "\r" in value):
         return json.dumps(value, ensure_ascii=False)
     dumped = yaml.safe_dump(value, default_flow_style=True, allow_unicode=True, width=1_000_000)
@@ -191,7 +218,7 @@ def _new_lines(keys: Sequence[str], indent: int, step: int, rendered: str) -> li
 
 def _step(lines: list[str]) -> int:
     content = [line for line in lines if _is_content(line)]
-    for current, following in zip(content, content[1:], strict=False):
+    for current, following in itertools.pairwise(content):
         if _indent(following) > _indent(current) and current.rstrip().endswith(":"):
             return _indent(following) - _indent(current)
     return 2
@@ -254,11 +281,14 @@ def _split_comment(rest: str) -> tuple[str, str]:
     return stripped.rstrip(" \t"), ""
 
 
-def _value_text(line: str, where: str, dotted: str) -> str:
+def _value_text(line: str, where: str, dotted: str, *, flow: bool = False) -> str:
+    """The value written after the key; a one-line flow list is allowed only where a list replaces it."""
     parts = _split_key(line)
     if parts is None:
         raise YamlEditError(f"Couldn't read the line for '{dotted}' in {where}; edit it by hand.")
     value, _comment = _split_comment(parts[1])
+    if flow and value.startswith("[") and value.endswith("]"):
+        return value
     if value.startswith(("&", "*", "!", "[", "{")):
         raise YamlEditError(f"'{dotted}' in {where} uses YAML features this editor won't change; edit it by hand.")
     return value
@@ -271,3 +301,82 @@ def _replace_value(line: str, rendered: str) -> str:
     prefix = line[: _indent(line)] + parts[0]
     ending = "\r\n" if line.endswith("\r\n") else "\n"
     return f"{prefix}: {rendered}{comment}{ending}"
+
+
+@dataclass(frozen=True)
+class Missing:
+    count: int
+    lines: list[str]
+
+
+_KEY_LINE = re.compile(r"^(?P<indent> *)(?P<key>[A-Za-z_][\w-]*):(?:\s|$)")
+
+
+def missing_settings(template: str, current: str) -> Missing:
+    """The settings in ``template`` that ``current`` doesn't mention, as the template's own lines (comments and all),
+    each under its section's header, ready to paste.
+
+    ``current`` is read as data, so a setting written in another style, or in another order, counts as present; a
+    commented-out one doesn't. Nothing is reported when ``current`` isn't a YAML mapping: loading the settings says
+    what's wrong with it more usefully.
+    """
+    try:
+        have = yaml.safe_load(current)
+    except yaml.YAMLError:
+        return Missing(0, [])
+    if not isinstance(have, dict):
+        return Missing(0, [])
+    lines = template.splitlines()
+    entries: list[tuple[tuple[str, ...], list[str]]] = []
+    stack: list[tuple[int, str]] = []
+    for index, line in enumerate(lines):
+        match = _KEY_LINE.match(line)
+        if match is None:
+            continue
+        indent = len(match["indent"])
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        path = (*(key for _, key in stack), match["key"])
+        block = [line]
+        for following in lines[index + 1 :]:
+            if (not following.strip() or len(following) - len(following.lstrip(" ")) <= indent
+                    or _KEY_LINE.match(following)):
+                break
+            block.append(following)
+        entries.append((path, block))
+        stack.append((indent, match["key"]))
+    sections = {path[:depth] for path, _ in entries for depth in range(1, len(path))}
+    headers = {path: block[0] for path, block in entries if path in sections}
+    out: list[str] = []
+    shown: set[tuple[str, ...]] = set()
+    count = 0
+    for path, block in entries:
+        if path in sections or _has(have, path):
+            continue
+        for depth in range(1, len(path)):
+            if path[:depth] not in shown:
+                out.append(headers[path[:depth]])
+                shown.add(path[:depth])
+        out.extend(block)
+        count += 1
+    return Missing(count, out)
+
+
+def report_missing(path: Path, template: str, out: Callable[[str], None]) -> int:
+    """Tell the owner which settings ``path`` doesn't list, with the lines to copy in; returns how many."""
+    missing = missing_settings(template, path.read_text(encoding="utf-8"))
+    if missing.count:
+        one = missing.count == 1
+        noun, use = ("setting", "it uses its default") if one else ("settings", "they use their defaults")
+        out(f"{path.name} doesn't list {missing.count} {noun}, so {use}. To change one, copy its line into {path}:")
+        for line in missing.lines:
+            out(f"    {line}")
+    return missing.count
+
+
+def _has(data: Any, path: tuple[str, ...]) -> bool:
+    for key in path:
+        if not isinstance(data, dict) or key not in data:
+            return False
+        data = data[key]
+    return True

@@ -26,18 +26,15 @@ separate adapters.
 
 from __future__ import annotations
 
-import re
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
-from datetime import datetime
-from email.utils import parseaddr
-
+import contextlib
 import imaplib
 import logging
+import re
 import sqlite3
 import time
-from collections.abc import Callable
-from datetime import UTC, timedelta
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from email import policy
 from email.parser import BytesParser
 from email.utils import parseaddr, parsedate_to_datetime
@@ -142,10 +139,8 @@ def imap_messages(*, host: str, user: str, password: str, since: datetime, mailb
     except imaplib.IMAP4.error as exc:
         raise CodeSourceError(f"The mailbox at {host} refused the sign-in or a request ({exc}).") from None
     finally:
-        try:
+        with contextlib.suppress(imaplib.IMAP4.error, OSError):
             client.logout()
-        except (imaplib.IMAP4.error, OSError):
-            pass
 
 
 def messages_db(*, since: datetime, path: Path = MESSAGES_DB, limit: int = 50) -> list[Message]:

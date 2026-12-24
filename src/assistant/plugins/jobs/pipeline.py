@@ -29,16 +29,16 @@ from ...core.fsutil import PRIVATE, read_json, write_atomic
 from ...core.llm import LLM, PlanLimitReached
 from ...core.plugin import Reply
 from ...core.telemetry import Telemetry
-from .adapters.base import Adapter, AdapterError, Applicant, SignupBlocked
 from .adapters.ashby import AshbyAdapter
+from .adapters.base import Adapter, AdapterError, Applicant, SignupBlocked
 from .adapters.greenhouse import GreenhouseAdapter
 from .adapters.lever import LeverAdapter
 from .adapters.workday import WorkdayAdapter
 from .ats import TermCache, extract_terms
 from .browser import render_pdf
+from .codes import wait_for_code
 from .config import JobsPaths, JobsSettings, contact
 from .control import Pause, RunLock, save_last_run
-from .codes import wait_for_code
 from .forms import AnswerBank, Fill, LabelCache, draft_answer, flatten, map_fields, resolve
 from .gating import Candidate, decide
 from .history import History

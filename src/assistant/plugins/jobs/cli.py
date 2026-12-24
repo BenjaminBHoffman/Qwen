@@ -8,15 +8,18 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from importlib import resources
 from pathlib import Path
 
 from ...core.actionlog import format_records
 from ...core.plugin import Reply
+from ...core.power import held_awake, on_battery
 from ...core.services import start
-from ...core.settings import ConfigError, Home
+from ...core.settings import ConfigError, Home, load_settings
+from ...core.yamledit import report_missing
+from . import review_screen
 from .browser import open_browser
 from .config import Browser, JobsPaths, init_jobs
-from . import review_screen
 from .control import Pause
 from .plugin import JobsPlugin
 
@@ -34,7 +37,10 @@ def register(commands: argparse._SubParsersAction) -> None:  # type: ignore[type
 
     add("init", _init, "Copy the example files into config/jobs/.")
     add("discover", _discover, "Look for new jobs and score them.")
-    add("run", _run, "Search, then apply to the best matches.").add_argument("--limit", type=int, default=10)
+    run = add("run", _run, "Search, then apply to the best matches.")
+    run.add_argument("--limit", type=int, default=10)
+    run.add_argument("--scheduled", action="store_true",
+                     help="as the LaunchAgent runs it: skipped on battery (lifecycle.on_battery: wait), Mac kept awake")
     apply = add("apply", _apply, "Apply to one job by its link.")
     apply.add_argument("url")
     apply.add_argument("--force", action="store_true", help="apply even if you applied before")
@@ -68,9 +74,13 @@ def _print(reply: Reply, out: Out) -> None:
 
 
 def _init(home: Home, args: argparse.Namespace, out: Out, ask: Callable[[str], str]) -> int:
-    created = init_jobs(JobsPaths(home.root))
+    paths = JobsPaths(home.root)
+    created = init_jobs(paths)
     for path in created:
         out(f"Created {path}")
+    if paths.settings not in created and paths.settings.exists():
+        template = resources.files("assistant.plugins.jobs").joinpath("examples", "settings.yaml")
+        report_missing(paths.settings, template.read_text(encoding="utf-8"), out)
     out("Next: fill in profile.yaml and master_resume.tex in config/jobs/, then run `assistant doctor`.")
     return 0
 
@@ -81,7 +91,16 @@ def _discover(home: Home, args: argparse.Namespace, out: Out, ask: Callable[[str
 
 
 def _run(home: Home, args: argparse.Namespace, out: Out, ask: Callable[[str], str]) -> int:
-    _print(_plugin(home).run_once(limit=max(args.limit, 0)), out)
+    if not args.scheduled:
+        _print(_plugin(home).run_once(limit=max(args.limit, 0)), out)
+        return 0
+    policy = load_settings(home).lifecycle
+    if policy.enabled and policy.on_battery == "wait" and on_battery() is True:
+        out("The Mac is on battery power, so this scheduled job run is skipped (lifecycle.on_battery: wait); the next "
+            "one runs on power.")
+        return 0
+    with held_awake():
+        _print(_plugin(home).run_once(limit=max(args.limit, 0)), out)
     return 0
 
 

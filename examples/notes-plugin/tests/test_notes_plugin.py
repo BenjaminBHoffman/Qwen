@@ -11,12 +11,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from assistant.core.notify import Notifier  # noqa: E402
-from assistant.core.plugin import PluginContext, load_plugins  # noqa: E402
-from assistant.core.services import start  # noqa: E402
-from assistant.core.settings import Home, init_home  # noqa: E402
-from assistant.voice.assistant import Assistant  # noqa: E402
-from notes_plugin import NotesPlugin  # noqa: E402
+from assistant.core.notify import Notifier
+from assistant.core.plugin import PluginContext, load_plugins
+from assistant.core.services import start
+from assistant.core.settings import Home, init_home
+from assistant.voice.assistant import Assistant
+from notes_plugin import NotesPlugin
 
 
 class NotesPluginTests(unittest.TestCase):

@@ -53,15 +53,15 @@ from typing import TYPE_CHECKING, Any, Literal
 import yaml
 from pydantic import BaseModel
 
+from ...core.decisions import DecisionError, Decisions
 from ...core.fsutil import PRIVATE, read_json, write_json
 from ...core.llm import LLM, LLMError, PlanLimitReached
-from ...core.decisions import DecisionError, Decisions
 from ...core.modelref import ModelSetting, candidates
 
 if TYPE_CHECKING:
     from playwright.sync_api import Page
 
-_RANGE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:-|–|—|to)\s*(\d+(?:\.\d+)?)")
+_RANGE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:-|\u2013|\u2014|to)\s*(\d+(?:\.\d+)?)")
 _AT_LEAST = re.compile(r"(\d+(?:\.\d+)?)\s*(?:\+|or more|and above|or above|and up)")
 _BELOW = re.compile(r"(?:less than|under|fewer than|below)\s*(\d+(?:\.\d+)?)")
 _UP_TO = re.compile(r"(?:up to|at most)\s*(\d+(?:\.\d+)?)")

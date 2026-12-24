@@ -21,7 +21,7 @@ import json
 import ssl
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from http.client import HTTPMessage
 from typing import IO, Any
@@ -101,6 +101,54 @@ def request(
         raise NetError(f"Couldn't connect to {url}: {exc.reason}.") from exc
     except OSError as exc:
         raise NetError(f"Couldn't connect to {url}: {exc}.") from exc
+
+
+class StreamRefused(NetError):
+    """A streamed request got an HTTP status other than 200; ``status`` and ``body`` (its start) say why."""
+
+    def __init__(self, url: str, status: int, body: bytes) -> None:
+        super().__init__(f"{url} answered {status}.")
+        self.status, self.body = status, body
+
+
+def stream_lines(
+    method: str,
+    url: str,
+    *,
+    timeout: float,
+    body: bytes | None = None,
+    headers: Mapping[str, str] | None = None,
+    max_line: int = 1_000_000,
+) -> Iterator[str]:
+    """Send one request and yield the response's lines as they arrive (server-sent events, Q-CONV1).
+
+    ``timeout`` bounds each wait for more of the answer, not the whole of it. A status other than 200 raises
+    ``StreamRefused``; no answer at all raises ``NetError``. Closing the iterator closes the connection, which is how
+    a server such as llama-server is told to stop generating.
+    """
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise NetError(f"Refusing to open {url!r}: only http and https URLs are allowed.")
+    req = urllib.request.Request(url, data=body, method=method, headers=dict(headers or {}))
+    try:
+        response = _opener(parts.hostname).open(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        with exc:
+            data = _read_capped(exc, 4096, url)
+        raise StreamRefused(url, exc.code, data) from None
+    except (TimeoutError, urllib.error.URLError, OSError) as exc:
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        if isinstance(reason, TimeoutError):
+            raise NetError(f"{url} didn't answer within {timeout:g} s.", timeout=True) from exc
+        raise NetError(f"Couldn't connect to {url}: {reason}.") from exc
+    try:
+        with response:
+            while line := response.readline(max_line):
+                yield line.decode("utf-8", "replace").rstrip("\r\n")
+    except TimeoutError as exc:
+        raise NetError(f"{url} stopped answering for {timeout:g} s.", timeout=True) from exc
+    except OSError as exc:
+        raise NetError(f"The answer from {url} broke off: {exc}.") from exc
 
 
 def is_loopback(host: str) -> bool:

@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 from assistant.core.llm import Completion, ModelUnavailable, PlanLimitReached, Request
 from assistant.core.modelref import ModelRef
 from assistant.core.notify import Notifier
 from assistant.core.plugin import Action, Confirm, Dialog, Metric, Plugin, Reply, Task
 from assistant.core.services import Services, start
-from assistant.voice.assistant import ASK, BRAIN_RULES, DIDNT_UNDERSTAND, Assistant
+from assistant.voice.assistant import ASK, BRAIN_RULES, DIDNT_UNDERSTAND, PERSONA, Assistant
 from tests.helpers import TempDirTestCase, make_home
 
 SETTINGS = """\
@@ -63,7 +63,7 @@ class Quiz(Dialog):
 class NotesPlugin(Plugin):
     name = "notes"
     title = "Notes"
-    written: list[str] = []
+    written: ClassVar[list[str]] = []
 
     def actions(self) -> list[Action]:
         return [
@@ -92,7 +92,8 @@ class RecordingNotifier(Notifier):
         super().__init__(desktop=False)
         self.sent: list[tuple[str, str]] = []
 
-    def send(self, title: str, message: str, *, link: str = "", urgent: bool = False) -> list[str]:
+    def send(self, title: str, message: str, *, link: str = "", urgent: bool = False,
+             actions: Sequence[tuple[str, str]] = (), kind: str = "", target: str = "") -> list[str]:
         self.sent.append((title, message))
         return []
 
@@ -167,7 +168,7 @@ class BrainTests(AssistantTestCase):
         self.assertEqual(self.first("could you jot down that remote roles matter, code 482913").say, "Noted.")
         request = self.brain.requests[0]
         prompt = request.messages[0].content
-        self.assertEqual(request.system, BRAIN_RULES)
+        self.assertEqual(request.system, f"{BRAIN_RULES}\n{PERSONA}\nYou are Qwen, a personal assistant.")
         for piece in ("- notes.add_note: Write a note. Slots: text.", "- answer:", "<data>", "Notes: 0 notes written",
                       "- I only want remote roles", "Owner: remember that I only want remote roles", "</data>"):
             self.assertIn(piece, prompt)
@@ -259,24 +260,16 @@ class FailureTests(AssistantTestCase):
         self.assertIn("token=REDACTED", reply.show)
 
 
-class HandoffDecisionTests(AssistantTestCase):
-    """Live conversation hands over only actions; conversation stays with the conversation model."""
+class PersonaBrainTests(AssistantTestCase):
+    """The persona shapes the brain (Q-PERS): its role and style follow the fixed rules, and never replace them."""
 
-    def test_only_actions_and_answers_to_them_get_replies(self) -> None:
-        self.assertIsNotNone(self.assistant.handle_action("note buy oat milk"))
-        self.assertEqual(NotesPlugin.written, ["buy oat milk"])
-        self.brain.answers.append({"action": "answer", "slots": [], "say": "It's Tuesday."})
-        self.assertIsNone(self.assistant.handle_action("what day is it"))
-        self.assertIsNone(self.assistant.handle_action("hmm, interesting"))
-        self.brain.answers.append({"action": "notes.clear", "slots": [], "say": ""})
-        question = self.assistant.handle_action("get rid of my notes")
-        assert question is not None
-        self.assertTrue(question[-1].follow_up)
-        answer = self.assistant.handle_action("yes")
-        assert answer is not None
-        self.assertFalse(answer[-1].follow_up)
-
-    def test_a_persona_style_reaches_the_brain(self) -> None:
-        styled = Assistant(self.services, style="Speak like Jarvis.")
+    def test_the_role_and_style_follow_the_rules(self) -> None:
+        styled = Assistant(self.services, role="You are Jarvis, a British AI.", style="Speak like Jarvis.")
         styled.handle("what's the weather like on mars")
-        self.assertIn("Speak like Jarvis.", self.brain.requests[-1].system)
+        self.assertEqual(self.brain.requests[-1].system,
+                         f"{BRAIN_RULES}\n{PERSONA}\nYou are Jarvis, a British AI.\nSpeak like Jarvis.")
+
+    def test_without_a_persona_the_name_stands_in(self) -> None:
+        self.assistant.handle("what's the weather like on mars")
+        self.assertIn(f"\nYou are {self.services.settings.name}, a personal assistant.",
+                      self.brain.requests[-1].system)

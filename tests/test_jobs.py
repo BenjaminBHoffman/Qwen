@@ -9,11 +9,11 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Any
 
-from assistant.core.llm import Completion, LLM, PlanLimitReached, Request
+from assistant.core.llm import LLM, Completion, PlanLimitReached, Request
 from assistant.core.modelref import ModelRef
 from assistant.core.notify import Notifier
-from assistant.core.settings import ConfigError
 from assistant.core.services import start
+from assistant.core.settings import ConfigError
 from assistant.core.telemetry import Telemetry
 from assistant.plugins.jobs import discovery
 from assistant.plugins.jobs.config import JobsPaths, JobsSettings, Search, init_jobs, load_jobs_settings

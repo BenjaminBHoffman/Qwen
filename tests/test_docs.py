@@ -34,9 +34,8 @@ class SetupGuideTests(unittest.TestCase):
         venv = Path("/Users/owner/assistant/.venv/bin")
         programs = Programs(Path("/Users/owner/assistant-home"), venv / "assistant",
                             Path("/opt/homebrew/bin/llama-server"), venv / "hindsight-api")
-        made = agents(programs, learning=True)
-        self.assertEqual(sorted(made), ["com.assistant.brief", "com.assistant.hindsight", "com.assistant.jobs",
-                                        "com.assistant.llama", "com.assistant.voice"])
+        made = {**agents(programs, learning=True), **agents(programs, local_model="external")}
+        self.assertEqual(sorted(made), ["com.assistant.hindsight", "com.assistant.llama", "com.assistant.voice"])
         for label, plist in made.items():
             with self.subTest(label=label):
                 data = plistlib.dumps(plist, fmt=plistlib.FMT_XML)

@@ -21,6 +21,7 @@ Guarantees:
 | ``magnitude/`` | Magnitude's local API |
 | ``kev/`` | Decision models at ``/v1/systemone`` |
 | ``claude-code/`` | The Claude Code CLI |
+| ``glimmer/`` | Muse Glimmer 1.5 on its own llama-server (port 8081): the planner |
 | (none) | The Anthropic API, for a Claude model ID |
 """
 
@@ -36,6 +37,7 @@ PREFIXES: dict[str, str] = {
     "local/": "local",
     "ollama/": "ollama",
     "magnitude/": "magnitude",
+    "glimmer/": "glimmer",
     "kev/": "kev",
     "claude-code/": "claude-code",
 }

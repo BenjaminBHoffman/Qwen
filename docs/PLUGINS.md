@@ -34,6 +34,12 @@ Action("add", "Write a quick note", slots=("text",), run=self._add,
 A request that matches a `quick=` pattern runs at once, without a model; named groups fill the slots. Anything else
 goes to the brain, which may choose your action by its description and fill its slots.
 
+Mark an action `lookup=True` when it only reads and answers within a few seconds (a list, a status, a search). In a
+conversation the brain then gets its answer back and says what it found in its own words, and can use it for a
+follow-up; past five seconds it finishes in the background and its answer is announced. Leave it off for anything
+that sends, changes, or starts work: such an action's own reply (often a question) ends the turn, and the
+gatekeeper decides as usual. A lookup's answer goes only to a local model.
+
 An action returns a result:
 
 - `Reply(say, show)`: spoken text, and optional Markdown for the screen;
@@ -52,6 +58,9 @@ The example's "clear my notes" returns a `Confirm`.
 - `metrics()`: `Metric(name, description, count(since))`, so "set a goal to write 3 notes by Friday" can be counted;
 - `models()`: the model strings it uses, so the doctor checks them;
 - `doctor()`: `Check(name, ok, detail, fix)` items;
+- `setup()` and `configure(values)`: the Mac app's setup sheet (`Setup(intro, fields, links)`, with `SetupField`s of
+  kind text, secret, choice, or bool), and applying what the owner filled in; a secret goes only to the Keychain, and
+  `SetupError` says what to fix, having changed nothing;
 - `help()`: a sentence added to "what can you do".
 
 ## Storage

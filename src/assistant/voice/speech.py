@@ -6,24 +6,34 @@ faster-whisper's ``WhisperModel(name).transcribe(path)``, which yields segments 
 Guarantees:
 - The browser's recording (WebM/Opus, MP4/AAC, or WAV) is converted by ffmpeg to 16 kHz mono 16-bit WAV in memory,
   then written to a private temporary file only for the engine to read, and removed at once.
-- Models load in the background when the server starts (NFR-4.4); until then ``available`` is false and the window
-  offers typing. A model that fails to load says why in the log, and typing keeps working.
+- Models load in the background when the server starts (NFR-4.4), and again on the first use after the lifecycle
+  unloaded them; until then ``available`` is false and the window offers typing. A model that fails to load
+  says why in the log, and typing keeps working.
 - Every call into a model runs on that engine's own worker thread, the one it was loaded on. MLX ties its GPU streams
   to the thread that created them and fails with "There is no Stream(gpu, 0) in current thread" when a model is used
   from another, as every HTTP request thread would (found on the owner's Mac). The worker is a daemon thread, so a
   model still downloading never holds up shutdown.
+- ``listen`` starts one turn's recognition for the audio stream (Q6b, Q-RISK10): with Parakeet, as the audio arrives
+  (``transcribe_stream``, verified against parakeet-mlx's documentation: ``add_audio`` then ``result.text``), every
+  call on the engine's thread, in half-second chunks, with at most twenty waiting; otherwise the whole turn is
+  recognized when it ends. A streaming session that can't start falls back to the whole turn.
 - Nothing leaves the Mac.
 """
 
 from __future__ import annotations
 
+import gc
 import importlib.util
+import io
 import logging
 import os
 import queue
 import subprocess
+import sys
 import tempfile
 import threading
+import time
+import wave
 from collections.abc import Callable
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
@@ -49,6 +59,17 @@ def to_wav16k(audio: bytes, *, ffmpeg: str = "ffmpeg", timeout: float = 60) -> b
     if done.returncode != 0 or len(done.stdout) <= 44:
         raise SpeechError(f"ffmpeg couldn't read the recording: {done.stderr.decode('utf-8', 'replace')[:200]}")
     return done.stdout
+
+
+def pcm_wav(pcm: bytes, rate: int = 16_000) -> bytes:
+    """16-bit mono samples, as they are, in a WAV container."""
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(rate)
+        out.writeframes(pcm)
+    return buffer.getvalue()
 
 
 class _Worker:
@@ -79,20 +100,74 @@ class _Worker:
                     future.set_exception(exc)
 
 
+def release_memory() -> None:
+    """Hand freed model memory back: Python's garbage first, then MLX's buffer cache if MLX is in use.
+
+    ``mx.clear_cache()`` is MLX's call since 0.24, and ``mx.metal.clear_cache()`` before it (verified in MLX's sources).
+    """
+    gc.collect()
+    mx = sys.modules.get("mlx.core")
+    clear = getattr(mx, "clear_cache", None) or getattr(getattr(mx, "metal", None), "clear_cache", None)
+    if clear is not None:
+        try:
+            clear()
+        except Exception:
+            log.debug("MLX couldn't clear its cache", exc_info=True)
+
+
 class _Background:
-    """Loads a model on its own worker thread and runs every later call there too; ``available`` once it's ready."""
+    """Loads a model on its own worker thread and runs every later call there too; ``available`` once it's ready.
+
+    The lifecycle unloads it while Qwen sleeps (``unload``, on that same thread), and any later use loads it again. A
+    model that failed to load isn't tried again for a minute, so a missing download doesn't loop.
+    """
 
     name = "engine"
+    retry_after = 60.0
 
     def __init__(self, load: Callable[[], Any]) -> None:
         self._load = load
         self._model: Any = None
         self._ready = threading.Event()
+        self._loading = False
+        self._failed_at: float | None = None
+        self._state = threading.Lock()
         self._worker = _Worker(f"engine-{self.name}")
         self.problem = ""
 
     def start(self) -> None:
+        """Load the model in the background, unless it's loaded, loading, or failed less than a minute ago."""
+        with self._state:
+            if self._loading or self._model is not None:
+                return
+            if self._failed_at is not None and time.monotonic() - self._failed_at < self.retry_after:
+                return
+            self._loading = True
+            self._ready.clear()
         self._worker.submit(self._run)
+
+    def unload(self, timeout: float = 30) -> None:
+        """Let go of the model on its own thread, and hand MLX's cached memory back to the system (decision 128)."""
+        def drop() -> None:
+            with self._state:
+                self._model = None
+                self._ready.clear()
+            release_memory()
+
+        self.call(drop, timeout=timeout)
+
+    def wait_ready(self, timeout: float) -> bool:
+        """Start loading if needed, then wait; True once the model is ready."""
+        self.start()
+        return self._ready.wait(timeout) and self._model is not None
+
+    @property
+    def loading(self) -> bool:
+        return self._loading
+
+    def submit(self, work: Callable[..., Any], *args: Any) -> Future[Any]:
+        """Queue ``work`` on the engine's worker thread without waiting (a streaming session's audio)."""
+        return self._worker.submit(work, *args)
 
     def call(self, work: Callable[..., Any], *args: Any, timeout: float = 120) -> Any:
         """Run ``work`` on the engine's worker thread, where its model was loaded, and wait for the result."""
@@ -104,17 +179,24 @@ class _Background:
     def _run(self) -> None:
         try:
             self._model = self._load()
+            self._failed_at = None
+            self.problem = ""
             self.warm_up()
         except Exception as exc:
             self.problem = f"{self.name} couldn't load: {exc}"
+            if self._model is None:
+                self._failed_at = time.monotonic()
             log.warning("%s", self.problem)
         finally:
+            with self._state:
+                self._loading = False
             self._ready.set()
 
     def warm_up(self) -> None:
         return None
 
-    def model(self, wait: float = 30) -> Any:
+    def model(self, wait: float = 60) -> Any:
+        self.start()
         self._ready.wait(wait)
         if self._model is None:
             raise SpeechError(self.problem or f"{self.name} is still loading.")
@@ -144,6 +226,108 @@ class _FileTranscriber(_Background):
     def _text(self, model: Any, path: str) -> str:
         raise NotImplementedError
 
+    def listen(self) -> TurnAudio | ParakeetStream:
+        """One turn's recognition, recognized when the turn ends."""
+        return TurnAudio(self.transcribe)
+
+
+class TurnAudio:
+    """One turn's audio (16 kHz mono 16-bit), kept and recognized as a whole when the turn ends."""
+
+    def __init__(self, transcribe: Callable[[bytes, str], str], *, most_seconds: float = 40) -> None:
+        self._transcribe = transcribe
+        self._pcm = bytearray()
+        self._most = int(most_seconds * 32_000)
+
+    def add(self, pcm: bytes) -> None:
+        if len(self._pcm) < self._most:
+            self._pcm += pcm
+
+    def partial(self) -> str:
+        return ""
+
+    def finish(self) -> str:
+        if not self._pcm:
+            return ""
+        return " ".join(self._transcribe(pcm_wav(bytes(self._pcm)), "audio/wav").split())
+
+    def cancel(self) -> None:
+        self._pcm.clear()
+
+
+class ParakeetStream:
+    """One turn recognized as it's spoken, with Parakeet's streaming mode, every call on the engine's own thread."""
+
+    chunk_bytes = 16_000
+    most_waiting = 20
+
+    def __init__(self, engine: _Background, model: Any) -> None:
+        self._engine = engine
+        self._buffer = bytearray()
+        self._waiting: list[Future[Any]] = []
+        self._latest = ""
+        self._warned = False
+        self._closed = False
+        self._manager: Any = None
+        self._stream: Any = None
+        engine.call(self._open, model, timeout=30)
+
+    def _open(self, model: Any) -> None:
+        self._manager = model.transcribe_stream(context_size=(256, 256))
+        self._stream = self._manager.__enter__()
+
+    @staticmethod
+    def samples(pcm: bytes) -> Any:
+        """16-bit samples as the float array the model takes (on the Mac: MLX)."""
+        import mlx.core as mx  # type: ignore[import-not-found]
+        import numpy as np  # type: ignore[import-not-found]
+
+        return mx.array(np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0)
+
+    def add(self, pcm: bytes) -> None:
+        self._buffer += pcm
+        if len(self._buffer) >= self.chunk_bytes:
+            self._send(bytes(self._buffer))
+            self._buffer.clear()
+
+    def _send(self, chunk: bytes, *, last: bool = False) -> None:
+        self._waiting = [future for future in self._waiting if not future.done()]
+        if len(self._waiting) >= self.most_waiting and not last:
+            if not self._warned:
+                self._warned = True
+                log.warning("Speech recognition fell behind the audio, so some of this turn was skipped.")
+            return
+        self._waiting.append(self._engine.submit(self._feed, chunk))
+
+    def _feed(self, chunk: bytes) -> None:
+        if self._closed or self._stream is None:
+            return
+        self._stream.add_audio(self.samples(chunk))
+        self._latest = str(self._stream.result.text)
+
+    def partial(self) -> str:
+        """The words so far, without waiting for the newest audio."""
+        return " ".join(self._latest.split())
+
+    def finish(self) -> str:
+        if self._buffer:
+            self._send(bytes(self._buffer), last=True)
+            self._buffer.clear()
+        return " ".join(str(self._engine.call(self._close, timeout=30)).split())
+
+    def cancel(self) -> None:
+        self._buffer.clear()
+        self._engine.submit(self._close)
+
+    def _close(self) -> str:
+        if self._closed:
+            return self._latest
+        self._closed = True
+        text = str(self._stream.result.text) if self._stream is not None else ""
+        if self._manager is not None:
+            self._manager.__exit__(None, None, None)
+        return text
+
 
 class ParakeetTranscriber(_FileTranscriber):
     name = "Parakeet"
@@ -158,6 +342,16 @@ class ParakeetTranscriber(_FileTranscriber):
 
     def _text(self, model: Any, path: str) -> str:
         return str(model.transcribe(path).text)
+
+    def listen(self) -> TurnAudio | ParakeetStream:
+        """One turn recognized as it's spoken; the whole turn when streaming can't start."""
+        model = self.model()
+        if callable(getattr(model, "transcribe_stream", None)):
+            try:
+                return ParakeetStream(self, model)
+            except Exception:
+                log.exception("Streaming recognition couldn't start, so this turn is recognized when it ends")
+        return TurnAudio(self.transcribe)
 
 
 class WhisperTranscriber(_FileTranscriber):

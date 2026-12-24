@@ -59,7 +59,9 @@ class Artifacts:
         self._clock = clock or (lambda: datetime.now().astimezone())
         self._lock = threading.Lock()
 
-    def save(self, title: str, markdown: str, *, source: str = "") -> Artifact:
+    def save(self, title: str, markdown: str, *, source: str = "", image: bytes | None = None) -> Artifact:
+        """Save a report; with ``image`` (PNG bytes), also save the picture beside it, which ``{image}`` in the
+        Markdown links to."""
         clean_title = " ".join(title.split()) or "Report"
         with self._lock:
             index = self._index()
@@ -69,6 +71,11 @@ class Artifacts:
             name, number = f"{stem}.md", 2
             while name in taken:
                 name, number = f"{stem}-{number}.md", number + 1
+            if image is not None:
+                if not image.startswith(b"\x89PNG\r\n\x1a\n"):
+                    raise ValueError("Only PNG images can be saved.")
+                write_atomic(self.folder / (name[:-3] + ".png"), image)
+                markdown = markdown.replace("{image}", f"/artifacts/{name[:-3]}.png")
             body = markdown if markdown.endswith("\n") else markdown + "\n"
             write_atomic(self.folder / name, body)
             artifact = Artifact(name, clean_title, now.isoformat(timespec="seconds"), source, len(body.encode("utf-8")))
@@ -84,6 +91,12 @@ class Artifacts:
     def since(self, when: datetime) -> list[Artifact]:
         with self._lock:
             return [artifact for artifact in self._index() if datetime.fromisoformat(artifact.created) >= when]
+
+    def image(self, name: str) -> bytes:
+        """A saved picture's bytes, by file name; anything that isn't a saved PNG here is not found."""
+        if not _IMAGE.fullmatch(name) or not (self.folder / name).is_file():
+            raise ArtifactNotFound(name)
+        return (self.folder / name).read_bytes()
 
     def load(self, name: str) -> str:
         """The report's Markdown. Raises ``ArtifactNotFound`` for a missing report or an invalid name."""
@@ -141,3 +154,6 @@ def slugify(text: str, limit: int = 60) -> str:
 def _day(created: str) -> str:
     moment = datetime.fromisoformat(created)
     return f"{moment:%b} {moment.day}"
+
+
+_IMAGE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.png")

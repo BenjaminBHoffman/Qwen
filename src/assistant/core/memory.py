@@ -43,12 +43,14 @@ HEADER = (
     "<!-- The assistant's memory: one note per line, each starting with \"- \".\n"
     "     Edit freely. New lines become notes and deleted lines are forgotten the next time the assistant looks. -->\n"
 )
-STOP_WORDS = frozenset(
-    """a about after all also am an and any are as at be been but by can could did do does for from had has have
-    he her his how i i'm if in into is it its it's just me my no not of on only or our out she so some than that the
-    their them then there these they this those to too up us was we were what when where which while who why will
-    with would you your""".split()
-)
+STOP_WORDS = frozenset({
+    "a", "about", "after", "all", "also", "am", "an", "and", "any", "are", "as", "at", "be", "been", "but", "by", "can",
+    "could", "did", "do", "does", "for", "from", "had", "has", "have", "he", "her", "his", "how", "i", "i'm", "if",
+    "in", "into", "is", "it", "its", "it's", "just", "me", "my", "no", "not", "of", "on", "only", "or", "our", "out",
+    "she", "so", "some", "than", "that", "the", "their", "them", "then", "there", "these", "they", "this", "those",
+    "to", "too", "up", "us", "was", "we", "were", "what", "when", "where", "which", "while", "who", "why", "will",
+    "with", "would", "you", "your",
+})
 
 
 class NoteError(ValueError):
