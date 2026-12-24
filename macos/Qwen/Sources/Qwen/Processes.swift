@@ -4,6 +4,7 @@
 // that exits is started again, soon and then later, at most three times in five minutes; after that the app shows
 // the last line of its log and waits for the owner.
 import Foundation
+import QwenKit  // RestartPolicy
 import ServiceManagement
 
 /// The home folder and the `qwenbot` command: the app's own setting, else what build.sh wrote into Info.plist.

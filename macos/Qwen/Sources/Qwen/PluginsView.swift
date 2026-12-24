@@ -5,8 +5,7 @@ import SwiftUI
 
 struct PluginsView: View {
     @ObservedObject var model: AppModel
-    @State private var name = ""
-    @State private var command = ""
+    @StateObject private var form = PluginForm()  // not @State: see PersonaForm in PersonasView.swift
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -67,16 +66,23 @@ struct PluginsView: View {
                 }
             }
             Text("Add an MCP server").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
-            TextField("Name (for example notes)", text: $name).textFieldStyle(.roundedBorder)
-            TextField("Command (for example npx -y @modelcontextprotocol/server-filesystem ~/Notes)", text: $command)
+            TextField("Name (for example notes)", text: $form.name).textFieldStyle(.roundedBorder)
+            TextField("Command (for example npx -y @modelcontextprotocol/server-filesystem ~/Notes)",
+                      text: $form.command)
                 .textFieldStyle(.roundedBorder)
             Button("Add") {
-                model.addPlugin(name: name, command: command)
-                name = ""
-                command = ""
+                model.addPlugin(name: form.name, command: form.command)
+                form.name = ""
+                form.command = ""
             }
-            .disabled(name.isEmpty || command.isEmpty)
+            .disabled(form.name.isEmpty || form.command.isEmpty)
         }
         .onAppear { model.refresh(.plugins) }
     }
+}
+
+/// The new MCP server being typed in (an object, not `@State`: see PersonaForm in PersonasView.swift).
+final class PluginForm: ObservableObject {
+    @Published var name = ""
+    @Published var command = ""
 }

@@ -221,6 +221,63 @@ class NocaTests(unittest.TestCase):
             noca.send("sb", "terminal", "POST", "/command/execute", {})
         self.assertEqual(caught.exception.code, "service_timeout")
 
+    def test_a_lite_session_that_is_already_running_counts(self):
+        # Seen live on the Mac: without -o json, NOCA says this on stderr in text, not JSON.
+        noca = Noca("noca", runner=lambda args, **k: Done(1, "", "Error: noca-agent: session_running: "
+                                                                   "session_running\n"))
+        noca.session_start("qwen-work")  # no exception
+
+    def test_other_session_errors_still_fail_with_their_code(self):
+        noca = Noca("noca", runner=lambda args, **k: Done(2, "", "Error: noca-agent: invalid_configuration: "
+                                                                   "missing service URL\n"))
+        with self.assertRaises(NocaError) as caught:
+            noca.session_start("qwen-work")
+        self.assertEqual(caught.exception.code, "invalid_configuration")
+        self.assertIn("A Lite session on qwen-work couldn't start", str(caught.exception))
+
+    def test_a_missing_session_named_in_text_is_started_and_the_request_retried(self):
+        calls = []
+
+        def runner(args, **kwargs):
+            calls.append(args[1:4])
+            if args[1:3] == ["task", "session"]:
+                return Done(0, "{}", "")
+            if len([c for c in calls if c[:2] == ["task", "send"]]) == 1:
+                return Done(2, "", "Error: noca-agent: no_running_session: no Lite session is running\n")
+            return Done(0, '{"data": {"status_code": 200, "body": {}}}', "")
+
+        transport = LiteTransport(Noca("noca", runner=runner), "qwen-work")
+        self.assertEqual(transport.request("terminal", "GET", "/health").status, 200)
+        self.assertIn(["task", "session", "start"], calls)
+
+    def test_a_failure_names_the_whole_command_and_shows_what_noca_printed(self):
+        # The first install's error was only "exit status 255": the step that failed was in the lines above.
+        printed = ("[CHECK] Checking Multipass availability\n"
+                   "[CONNECT] Validating SSH connectivity to 192.168.252.6:22\n"
+                   "Error: exit status 255\n")
+        noca = Noca("noca", runner=lambda args, **k: Done(1, "", printed))
+        with self.assertRaises(NocaError) as caught:
+            noca.vm_create("v0.0.2")
+        error = caught.exception
+        self.assertEqual(str(error), "`noca vm create --service-tag v0.0.2` failed (exit 1): exit status 255")
+        self.assertIn("Validating SSH connectivity to 192.168.252.6:22", error.detail)
+        self.assertNotIn("exit status 255", error.detail)  # already in the message
+        self.assertEqual(error.__notes__, ["NOCA printed:\n" + error.detail])  # what tracebacks and setup show
+        self.assertEqual(error.exit_code, 1)
+
+    def test_long_output_keeps_its_end_and_secrets_are_scrubbed(self):
+        printed = "".join(f"step {n}\n" for n in range(100)) + ("Authorization: Bearer "
+                                                                 "sk-ant-abc123def456ghi789jkl012mno345pqr678\n")
+        noca = Noca("noca", runner=lambda args, **k: Done(1, printed, "Error: denied\n"))
+        with self.assertRaises(NocaError) as caught:
+            noca.call("router", "start")
+        error = caught.exception
+        self.assertNotIn("\n", str(error))  # one line: safe to show or speak
+        self.assertIn("step 99", error.detail)
+        self.assertNotIn("step 10\n", error.detail)
+        self.assertTrue(error.detail.startswith("...\n"))
+        self.assertNotIn("sk-ant-abc123", error.detail + "".join(error.__notes__))
+
 
 if __name__ == "__main__":
     unittest.main()

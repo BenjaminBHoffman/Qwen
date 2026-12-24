@@ -89,7 +89,7 @@ class Core:
         self.announcer = self.events
         self.gate = Gate(self.store, self.events, lambda: self.settings.noca.mac_approval)
         self.noca = noca or Noca()
-        self.targets = Targets(lambda: self.settings, self.home.noca_state)
+        self.targets = Targets(lambda: self.settings, self.home.noca_state, noca=self.noca)
         work = self.settings.work
         self.orchestrator = Orchestrator(self.client, self.store, self.gate, self.events,
                                          max_milestones=work.max_milestones, review_rounds=work.review_rounds,
@@ -220,6 +220,8 @@ class Core:
 
     # Workspaces -------------------------------------------------------------------------------------------------
     def workspace_for(self, project: Project) -> Workspace:
+        if self.settings.noca.workbench_vm:  # NOCA's services don't come back by themselves when the VM boots
+            self.targets.ready(self.settings.noca.workbench_vm)
         transport = LiteTransport(self.noca, self.settings.noca.workbench_sandbox)
         return Workspace(transport, f"{self.vm_home(transport)}/qwen/{project.slug}",
                          command_timeout=self.settings.work.command_timeout)
@@ -227,6 +229,8 @@ class Core:
     def mac_workspace_for(self, project: Project) -> Workspace:
         if not project.delivered_to:
             raise RuntimeError(f"{project.title} isn't on the Mac yet.")
+        if self.settings.noca.mac_target:  # NOCA's launchd jobs on the Mac end at logout and restart
+            self.targets.ready(self.settings.noca.mac_target, vm=False)
         return Workspace(LiteTransport(self.noca, self.settings.noca.mac_sandbox), project.delivered_to,
                          command_timeout=self.settings.work.command_timeout)
 

@@ -51,11 +51,12 @@ containment, and the app is new. Ported modules keep their original comments, in
    at first), and a missing Lite session is started and the request retried.
 
 7. **The workbench by default, the Mac with approval** (work/gate.py). Projects are built in a Multipass VM that
-   `noca vm create` makes (resized to 4 CPUs, 4 GB, 40 GB). Two things touch the Mac, and both ask first, showing
-   the exact path or command: copying a finished project out (`deliver`), and running a command in a delivered
-   project's folder (`mac`). `noca.mac_approval: each_time` (the default) asks every time; a yes is used once.
-   `once_per_project` asks once per kind per project. Decisions come only from the app's buttons, a paired device,
-   or the brain's approve/decline tools, which its rules restrict to what you said.
+   `noca vm create` makes (given at least 4 CPUs, 4 GB, 40 GB, never less than NOCA gave it; NOCA's services are started
+   again whenever the VM restarts, before each project, and before each approved Mac command). Two things touch the Mac,
+   and both ask first, showing the exact path or command: copying a finished project out (`deliver`), and running a
+   command in a delivered project's folder (`mac`). `noca.mac_approval: each_time` (the default) asks every time; a yes
+   is used once. `once_per_project` asks once per kind per project. Decisions come only from the app's buttons, a paired
+   device, or the brain's approve/decline tools, which its rules restrict to what you said.
 
 8. **Orchestration in checkpointed milestones** (agents/orchestrator.py, work/store.py). Design, then a plan of
    milestones, each with a shell command that exits 0 only when it works, then building. The orchestrator runs

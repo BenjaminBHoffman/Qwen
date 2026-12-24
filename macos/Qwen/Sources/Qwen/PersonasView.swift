@@ -9,15 +9,7 @@ import UniformTypeIdentifiers
 
 struct PersonasView: View {
     @ObservedObject var model: AppModel
-    @State private var selected = ""
-    @State private var name = ""
-    @State private var personality = ""
-    @State private var style = ""
-    @State private var builtin = "af_heart"
-    @State private var transcript = ""
-    @State private var rights = ""
-    @State private var creating = false
-    @State private var describing = ""
+    @StateObject private var form = PersonaForm()  // not @State: see PersonaForm
     @StateObject private var recorder = ClipRecorder()
 
     static let passage = "The morning light settled over the quiet harbor, and one by one the little boats began to "
@@ -43,7 +35,7 @@ struct PersonasView: View {
                     }
                 }
                 Button("New persona") { startNew() }
-                if creating || !selected.isEmpty {
+                if form.creating || !form.selected.isEmpty {
                     editor(list)
                 }
             } else {
@@ -56,66 +48,71 @@ struct PersonasView: View {
     @ViewBuilder
     private func editor(_ list: PersonaList) -> some View {
         Card(tint: .purple) {
-            Text(creating ? "New persona" : "Edit \(name)").font(.headline)
-            TextField("Name", text: $name).textFieldStyle(.roundedBorder)
+            Text(form.creating ? "New persona" : "Edit \(form.name)").font(.headline)
+            TextField("Name", text: $form.name).textFieldStyle(.roundedBorder)
             Text("Personality").font(.caption).foregroundStyle(.secondary)
-            TextEditor(text: $personality).frame(height: 70).font(.callout)
+            TextEditor(text: $form.personality).frame(height: 70).font(.callout)
                 .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary))
-            TextField("Reply style (for example: brief and dry)", text: $style).textFieldStyle(.roundedBorder)
-            Picker("Built-in voice", selection: $builtin) {
+            TextField("Reply style (for example: brief and dry)", text: $form.style)
+                .textFieldStyle(.roundedBorder)
+            Picker("Built-in voice", selection: $form.builtin) {
                 ForEach(list.voices, id: \.self) { Text($0).tag($0) }
             }
             HStack {
-                Button(creating ? "Create" : "Save") {
-                    model.savePersona(["name": name, "slug": creating ? "" : selected, "personality": personality,
-                                       "reply_style": style, "voice": ["builtin": builtin]], new: creating)
-                    creating = false
+                Button(form.creating ? "Create" : "Save") {
+                    model.savePersona(["name": form.name, "slug": form.creating ? "" : form.selected,
+                                       "personality": form.personality, "reply_style": form.style,
+                                       "voice": ["builtin": form.builtin]], new: form.creating)
+                    form.creating = false
                 }
-                .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
-                if !creating {
-                    Button("Hear") { model.preview(selected, voice: builtin) }
-                    Button("Duplicate") { model.personaAction(selected, "duplicate", ["name": "\(name) copy"]) }
+                .disabled(form.name.trimmingCharacters(in: .whitespaces).isEmpty)
+                if !form.creating {
+                    Button("Hear") { model.preview(form.selected, voice: form.builtin) }
+                    Button("Duplicate") {
+                        model.personaAction(form.selected, "duplicate", ["name": "\(form.name) copy"])
+                    }
                     Button("Delete", role: .destructive) {
-                        model.personaAction(selected, "delete")
-                        selected = ""
+                        model.personaAction(form.selected, "delete")
+                        form.selected = ""
                     }
                 }
             }
             .controlSize(.small)
-            if !creating {
+            if !form.creating {
                 Divider()
                 Text("Voice to clone").font(.caption.weight(.semibold))
                 Text("Use your own voice, or the voice of someone who has agreed to it.")
                     .font(.caption2).foregroundStyle(.secondary)
-                TextField("Who is speaking, and why you may use their voice", text: $rights)
+                TextField("Who is speaking, and why you may use their voice", text: $form.rights)
                     .textFieldStyle(.roundedBorder)
-                TextField("What the clip says (helps the clone)", text: $transcript).textFieldStyle(.roundedBorder)
+                TextField("What the clip says (helps the clone)", text: $form.transcript)
+                    .textFieldStyle(.roundedBorder)
                 HStack {
                     Button("Upload a clip...") { chooseClip() }
                     Button(recorder.recording ? "Recording... \(recorder.secondsLeft)" : "Record 10 seconds") {
-                        transcript = Self.passage
+                        form.transcript = Self.passage
                         recorder.record(seconds: 10) { url in
-                            model.uploadClip(selected, file: url, transcript: Self.passage, rights: rights)
+                            model.uploadClip(form.selected, file: url, transcript: Self.passage, rights: form.rights)
                         }
                     }
-                    .disabled(recorder.recording || rights.count < 8)
+                    .disabled(recorder.recording || form.rights.count < 8)
                 }
                 .controlSize(.small)
                 if recorder.recording {
                     Text("Read aloud: \(Self.passage)").font(.callout)
                 }
-                if rights.count < 8 {
+                if form.rights.count < 8 {
                     Text("Fill in who is speaking first.").font(.caption2).foregroundStyle(.secondary)
                 }
                 Divider()
                 Text("Or describe a voice").font(.caption.weight(.semibold))
-                TextField("For example: a warm, low, unhurried voice with a slight smile", text: $describing)
+                TextField("For example: a warm, low, unhurried voice with a slight smile", text: $form.describing)
                     .textFieldStyle(.roundedBorder)
                 Button("Design this voice") {
-                    model.designVoice(selected, description: describing)
+                    model.designVoice(form.selected, description: form.describing)
                 }
                 .controlSize(.small)
-                .disabled(describing.count < 8 || model.busy)
+                .disabled(form.describing.count < 8 || model.busy)
                 Text("Qwen makes a sample in that voice once (about half a minute) and keeps it as this persona's voice.")
                     .font(.caption2).foregroundStyle(.secondary)
                 if !recorder.problem.isEmpty {
@@ -126,23 +123,23 @@ struct PersonasView: View {
     }
 
     private func edit(_ persona: PersonaInfo) {
-        creating = false
-        selected = persona.slug
-        name = persona.name
-        personality = persona.personality
-        style = persona.replyStyle
-        builtin = persona.voice.builtin
-        transcript = persona.voice.transcript
-        rights = persona.voice.rights
+        form.creating = false
+        form.selected = persona.slug
+        form.name = persona.name
+        form.personality = persona.personality
+        form.style = persona.replyStyle
+        form.builtin = persona.voice.builtin
+        form.transcript = persona.voice.transcript
+        form.rights = persona.voice.rights
     }
 
     private func startNew() {
-        creating = true
-        selected = ""
-        name = ""
-        personality = ""
-        style = ""
-        builtin = "af_heart"
+        form.creating = true
+        form.selected = ""
+        form.name = ""
+        form.personality = ""
+        form.style = ""
+        form.builtin = "af_heart"
     }
 
     private func chooseClip() {
@@ -151,8 +148,25 @@ struct PersonasView: View {
         panel.allowsMultipleSelection = false
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        model.uploadClip(selected, file: url, transcript: transcript, rights: rights)
+        model.uploadClip(form.selected, file: url, transcript: form.transcript, rights: form.rights)
     }
+}
+
+/// What the persona editor is editing. Why an object and not `@State`: in the macOS 27 SDK, SwiftUI's `@State` is a
+/// macro whose plugin (SwiftUIMacros) ships only with Xcode, so with Apple's command line tools alone every `@State`
+/// fails to build ("plugin for module 'SwiftUIMacros' not found"). `@StateObject` and `@ObservedObject` are still
+/// plain property wrappers, so a view keeps its own state in a small ObservableObject like this one. Don't add
+/// `@State`, `@Entry`, `@Previewable`, or `#Preview` to this app; tests/test_swift_sources.py checks.
+final class PersonaForm: ObservableObject {
+    @Published var selected = ""
+    @Published var name = ""
+    @Published var personality = ""
+    @Published var style = ""
+    @Published var builtin = "af_heart"
+    @Published var transcript = ""
+    @Published var rights = ""
+    @Published var creating = false
+    @Published var describing = ""
 }
 
 /// Ten seconds of the microphone, as 16-bit 24 kHz mono WAV.

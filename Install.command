@@ -123,6 +123,22 @@ fi
 
 # 4. Qwen itself --------------------------------------------------------------------------------------------------
 step "Installing Qwen"
+# The copy below mirrors this folder with --delete, so a folder that lost files (say a Finder "Replace" swapped in a
+# folder holding only a few changed files) would delete them from the installed copy too, and pip would then fail
+# with "ModuleNotFoundError: qwenbot". Check first, and leave the installed copy alone if anything is missing.
+missing=""
+for item in pyproject.toml src/qwenbot/__init__.py src/qwenbot/cli.py src/qwenbot/agents/brain.py \
+            src/qwenbot/models/server.py src/qwenbot/noca/setup.py src/qwenbot/server/core.py \
+            src/qwenbot/voice/stream.py src/qwenbot/work/runner.py src/qwenbot/util/procs.py \
+            macos/Qwen/Package.swift macos/Qwen/Info.plist macos/Qwen/build.sh \
+            macos/Qwen/Sources/Qwen/QwenApp.swift macos/Qwen/Sources/QwenKit/Models.swift; do
+  [ -e "$HERE/$item" ] || missing="$missing $item"
+done
+if [ -n "$missing" ]; then
+  fail "This Qwen folder ($HERE) is missing files:$missing. Nothing was copied, so $APP_DIR is untouched. If you added
+files by replacing a folder, put the whole project back (copy from $APP_DIR, or unzip the project again), add the
+changed files with unzip -o or ditto so folders merge, then run Install.command again."
+fi
 mkdir -p "$APP_DIR"
 rsync -a --delete --exclude .git --exclude '.venv' --exclude '__pycache__' --exclude '.build' "$HERE/" "$APP_DIR/" \
   || fail "Couldn't copy Qwen into $APP_DIR."

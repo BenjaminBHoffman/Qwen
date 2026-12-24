@@ -3,8 +3,17 @@ your Mac, which Qwen touches only with your approval.
 
 The workbench is a Multipass VM that ``noca vm create`` made (Ubuntu 24.04 with a desktop and NOCA's controllers).
 Multipass commands used here (verified against Multipass's documentation; live checks in docs/HANDOFF.md):
-``multipass info NAME --format json``, ``start``/``stop``, ``set local.NAME.cpus|memory|disk=...`` while stopped,
-``exec NAME -- cmd``, and ``transfer NAME:path local``.
+``multipass info NAME --format json``, ``start``/``stop``, ``get``/``set local.NAME.cpus|memory|disk`` (set only
+while stopped), ``exec NAME -- cmd``, and ``transfer NAME:path local``.
+
+NOCA's services (the computer, browser, and terminal controllers) don't come back by themselves when the VM boots
+(NOCA issue #126, seen live: a fresh clone said "NOCA services are not running"), and on this Mac they run as launchd
+jobs that don't survive a restart or logout. So whenever Qwen starts the VM, and before each project run and each
+approved Mac command, ``noca vm services start`` brings them up (it does nothing if they're already running).
+"degraded" counts as up: it means desktop capture isn't available, and Qwen only uses the terminal.
+
+Shutting the VM down asks the guest first (``sudo systemctl poweroff``): Multipass's own stop presses the virtual
+power button, which the desktop's login screen can swallow (NOCA issue #187).
 
 Delivering a project copies it out of the VM as one archive (git history included, dependencies such as
 node_modules left behind) into a new folder under ``work.deliver_to``; an existing folder is never overwritten.
@@ -14,20 +23,27 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shlex
 import shutil
 import tarfile
 import tempfile
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from ..util.fsutil import read_json, write_json
 from ..util.procs import Done, run, which
+from .cli import Noca, NocaError
 
 log = logging.getLogger(__name__)
 
 EXCLUDE = ("node_modules", ".venv", "venv", "__pycache__", "target", "dist", "build", ".pytest_cache")
+UP = ("running", "degraded")  # NOCA's service states the terminal works in
+GIB = 1024 ** 3
+_SIZE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([KMGT]?)(?:i?B)?\s*$", re.IGNORECASE)
+_UNIT = {"": 1, "K": 1024, "M": 1024 ** 2, "G": GIB, "T": 1024 ** 4}
 
 
 class TargetError(RuntimeError):
@@ -35,8 +51,17 @@ class TargetError(RuntimeError):
 
 
 class Targets:
-    def __init__(self, settings: Callable[[], Any], state_file: Path, *, runner: Callable[..., Done] = run) -> None:
+    def __init__(self, settings: Callable[[], Any], state_file: Path, *, runner: Callable[..., Done] = run,
+                 noca: Noca | None = None, sleep: Callable[[float], None] = time.sleep,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self._settings, self.state_file, self._run = settings, state_file, runner
+        self._noca, self._sleep, self._clock = noca, sleep, clock
+
+    @property
+    def noca(self) -> Noca:
+        if self._noca is None:
+            self._noca = Noca()
+        return self._noca
 
     @property
     def state(self) -> dict[str, Any]:
@@ -85,28 +110,88 @@ class Targets:
         return found
 
     def start(self, target: str) -> None:
+        """The Devices tab's Start: the VM running, with NOCA's services up."""
+        self.ready(self._workbench(target))
+
+    def stop(self, target: str) -> None:
+        if not self.power_off(self._workbench(target)):
+            raise TargetError("The workbench didn't shut down within a few minutes; try Stop again.")
+
+    def _workbench(self, target: str) -> str:
         if target != "workbench":
             raise TargetError("Only the workbench VM can be started and stopped from here.")
         name = self._settings().noca.workbench_vm
-        done = self.multipass("start", name, timeout=600)
-        if not done.ok:
-            raise TargetError(f"The workbench didn't start: {done.last_line()}")
+        if not name:
+            raise TargetError("There's no workbench yet; run `qwenbot noca setup`.")
+        return name
 
-    def stop(self, target: str) -> None:
-        if target != "workbench":
-            raise TargetError("Only the workbench VM can be started and stopped from here.")
-        done = self.multipass("stop", self._settings().noca.workbench_vm, timeout=300)
-        if not done.ok:
-            raise TargetError(f"The workbench didn't stop: {done.last_line()}")
-
-    def resize(self, name: str, *, cpus: int, memory_gb: int, disk_gb: int) -> None:
-        """Give the workbench room to build (Multipass changes these only while the VM is stopped)."""
-        self.multipass("stop", name, timeout=300)
-        for key, value in (("cpus", str(cpus)), ("memory", f"{memory_gb}G"), ("disk", f"{disk_gb}G")):
-            done = self.multipass("set", f"local.{name}.{key}={value}", timeout=60)
+    # Ready ------------------------------------------------------------------------------------------------------
+    def ready(self, name: str, *, vm: bool = True) -> None:
+        """``name`` running (when it's a VM) with NOCA's services up; raises ``TargetError`` saying what isn't."""
+        if vm and self.vm_info(name).get("state") != "running":
+            done = self.multipass("start", name, timeout=600)
             if not done.ok:
-                log.warning("Couldn't set the workbench's %s: %s", key, done.last_line())
-        self.multipass("start", name, timeout=600)
+                raise TargetError(f"The workbench {name} didn't start: {done.last_line()}")
+        try:
+            self.noca.services_start(name)
+        except NocaError as exc:
+            state = self.noca.services_state(name)
+            if state not in UP:
+                error = TargetError(f"NOCA's services on {name} didn't start ({state or 'state unknown'}): {exc}")
+                for note in getattr(exc, "__notes__", ()):
+                    error.add_note(note)
+                raise error from exc
+            log.warning("NOCA's services on %s are %s, though starting them said: %s", name, state, exc)
+
+    # Size -------------------------------------------------------------------------------------------------------
+    def size(self, name: str) -> dict[str, int | None]:
+        """What Multipass has given ``name``: CPUs, and memory and disk in bytes (None where it didn't say)."""
+        found: dict[str, int | None] = {}
+        for key in ("cpus", "memory", "disk"):
+            done = self.multipass("get", f"local.{name}.{key}", timeout=30)
+            text = done.out.strip() if done.ok else ""
+            found[key] = (int(text) if text.isdigit() else None) if key == "cpus" else _bytes(text)
+        return found
+
+    def resize(self, name: str, *, cpus: int, memory_gb: int, disk_gb: int) -> list[str]:
+        """Give the workbench at least this much room to build, never less than NOCA gave it, and leave it running
+        with NOCA's services up. A resize stops the VM (Multipass changes size only then), so a VM that's already
+        big enough isn't touched. Returns notes on what couldn't be resized; raises ``TargetError`` if the VM or
+        its services won't come up."""
+        have = self.size(name)
+        wanted = {"cpus": (cpus, str(cpus)), "memory": (memory_gb * GIB, f"{memory_gb}G"),
+                  "disk": (disk_gb * GIB, f"{disk_gb}G")}
+        short = [(key, value) for key, (amount, value) in wanted.items()
+                 if have.get(key) is None or (have[key] or 0) < amount * 0.99]
+        notes: list[str] = []
+        if short and self.power_off(name):
+            for key, value in short:
+                done = self.multipass("set", f"local.{name}.{key}={value}", timeout=60)
+                if not done.ok:
+                    notes.append(f"its {key} couldn't be set to {value} ({done.last_line()})")
+        elif short:
+            notes.append("it didn't shut down to be resized, so it keeps the size NOCA gave it")
+        self.ready(name)
+        return notes
+
+    def power_off(self, name: str) -> bool:
+        """Shut ``name`` down cleanly; True once it's stopped. The guest is asked first; Multipass's own stop
+        presses the virtual power button, which the login screen can swallow (NOCA #187)."""
+        if self.vm_info(name).get("state") == "stopped":
+            return True
+        self.multipass("exec", name, "--", "sudo", "systemctl", "poweroff", timeout=60)  # its SSH session ends too
+        if self._wait_for(name, "stopped", 90):
+            return True
+        self.multipass("stop", name, timeout=180)
+        return self._wait_for(name, "stopped", 30)
+
+    def _wait_for(self, name: str, state: str, seconds: float) -> bool:
+        deadline = self._clock() + seconds
+        while self.vm_info(name).get("state") != state:
+            if self._clock() >= deadline:
+                return False
+            self._sleep(3)
+        return True
 
     def deliver(self, vm: str, source: str, destination_root: Path, slug: str) -> Path:
         """Copy ``source`` (a folder in the VM) into a new folder under ``destination_root``; returns where."""
@@ -131,6 +216,12 @@ class Targets:
             shutil.move(str(unpacked / name), target)
         self.multipass("exec", vm, "--", "rm", "-f", archive, timeout=60)
         return target
+
+
+def _bytes(text: str) -> int | None:
+    """A size as Multipass writes it (``4.0GiB``, ``40G``, ``4294967296``) in bytes; None if it isn't one."""
+    match = _SIZE.match(text or "")
+    return int(float(match.group(1)) * _UNIT[match.group(2).upper()]) if match else None
 
 
 def _free(path: Path) -> Path:

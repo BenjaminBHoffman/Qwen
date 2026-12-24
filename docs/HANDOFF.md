@@ -49,13 +49,18 @@ When one fails, paste the error lines (and `qwenbot doctor`'s output) into the c
   - [ ] `noca sandbox create ... --lite` makes a Lite sandbox, and `noca sandbox link` accepts the target;
   - [ ] `noca task send ... -o json` prints one JSON object whose `data` holds `status_code` and `body`;
   - [ ] the terminal controller's `/file/read` answers with the text in `output` or `content`.
-- [ ] `multipass info <vm>` shows 4 CPUs, 4 GB, 40 GB, and no mounts from the Mac.
+- [ ] `multipass info <vm>` shows at least 4 CPUs, 4 GB, 40 GB, and no mounts from the Mac.
+- [ ] `noca vm services status <vm>` says running after setup, after Stop and Start in the Devices tab, and
+      after the Mac restarts and a project begins (NOCA's services don't come back with the VM by themselves).
 - [ ] The workbench's user and home (`/home/ubuntu` expected; Qwen asks the VM and remembers it).
 
 ## 4. The app
 
-- [ ] `macos/Qwen/build.sh --install` compiles with the command line tools. Paste any compiler error: the Swift
-      has never been through a compiler.
+- [ ] `macos/Qwen/build.sh --install` compiles with the command line tools. Found on the first real build
+      (December 2026, macOS 27 SDK): SwiftUI's `@State` is now a macro whose plugin only Xcode has, so the app
+      uses no SwiftUI macros (a view keeps its state in an ObservableObject; `tests/test_swift_sources.py`
+      checks), and Processes.swift was missing `import QwenKit`. Paste any other compiler error: the rest of
+      the Swift has passed type checking but not yet the compiler's later checks.
 - [ ] The panel appears in the bottom-right corner, floats over other windows on every Space, drags, and snaps to
       the nearest corner; the chevron opens the tabs.
 - [ ] The microphone prompt names Qwen; after allowing it, tapping the orb says "I'm listening." and listens.

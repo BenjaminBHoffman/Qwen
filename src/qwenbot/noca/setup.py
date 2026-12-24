@@ -3,7 +3,9 @@
 1. ``noca gateway start`` (OpenShell, on Colima's Docker socket).
 2. The router: a ``local`` provider called ``qwenbot`` pointing at the model gateway, with ``noca/planning`` going to
    the orchestrator and ``noca/general`` to the brain (both read screenshots, which NOCA's own tasks send).
-3. The workbench: ``noca vm create`` once, then resized for building software.
+3. The workbench: ``noca vm create`` once (its name is saved at once, so a later failure can't orphan it), then
+   given room to build, never less than NOCA gave it, and left running with NOCA's services up. Each run checks
+   these again, so running setup again also repairs a workbench whose services stopped.
 4. This Mac as a target: ``noca vm add local`` once (its terminal is used only after your approval).
 5. Two Lite sandboxes, one linked to each target: Qwen's coder chooses every action itself, and the sandbox checks,
    sends, and records each one.
@@ -49,6 +51,9 @@ def run_setup(home: Home, noca: Noca, targets: Targets, *, tag: str, gateway_url
         except (NocaError, OSError, RuntimeError) as exc:
             steps.append(Step(name, False, str(exc)))
             say(f"   Couldn't: {exc}")
+            for note in getattr(exc, "__notes__", ()):  # what NOCA printed, for the full story
+                for line in str(note).splitlines():
+                    say(f"      {line}")
             return False
 
     if not noca.available():
@@ -67,15 +72,21 @@ def run_setup(home: Home, noca: Noca, targets: Targets, *, tag: str, gateway_url
 
     def workbench() -> str:
         nonlocal settings
-        current = settings.noca.workbench_vm
-        if current and targets.vm_info(current).get("state") not in ("missing", "unknown"):
-            return f"The workbench {current} already exists."
-        name, url = noca.vm_create(tag)
-        targets.remember(desktop_url=url)
-        targets.resize(name, cpus=settings.noca.vm_cpus, memory_gb=settings.noca.vm_memory_gb,
-                       disk_gb=settings.noca.vm_disk_gb)
-        settings = settings_module.update(home, {"noca.workbench_vm": name})
-        return f"Created the workbench {name}" + (f"; watch its desktop at {url}." if url else ".")
+        name, made = settings.noca.workbench_vm, False
+        info = targets.vm_info(name) if name else {"state": "missing"}
+        if info.get("state") == "unknown":  # Multipass didn't answer: don't make a second workbench
+            raise RuntimeError(f"Multipass couldn't say how the workbench {name} is: {info.get('problem')}")
+        if info.get("state") == "missing":
+            name, url = noca.vm_create(tag)
+            targets.remember(desktop_url=url)
+            settings = settings_module.update(home, {"noca.workbench_vm": name})
+            made = True
+        notes = targets.resize(name, cpus=settings.noca.vm_cpus, memory_gb=settings.noca.vm_memory_gb,
+                               disk_gb=settings.noca.vm_disk_gb)
+        url = targets.state.get("desktop_url", "") if made else ""
+        said = (f"Created the workbench {name}" if made else f"The workbench {name} is ready") + \
+            ", with NOCA's services running" + (f"; watch its desktop at {url}." if url else ".")
+        return said + "".join(f" Note: {note}." for note in notes)
 
     has_vm = step("Create the workbench VM", workbench)
 

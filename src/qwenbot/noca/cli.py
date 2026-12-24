@@ -12,7 +12,19 @@ Verified December 2026 against NOCA's documentation, README, and issues (each a 
   --json BODY [--timeout S] -o json``, which prints one JSON result whose ``data`` holds ``status_code`` and ``body``.
 
 Not documented, so read defensively: the exact result envelope (``ok``/``error`` keys), and how ``vm add local``
-names the target. Errors become ``NocaError`` with NOCA's own error code when it gives one.
+names the target.
+
+Errors become ``NocaError``. Its code is NOCA's own error code, read from the JSON result on either stream, or from
+the text form that commands print without ``-o json`` (seen live: ``Error: noca-agent: session_running:
+session_running`` on stderr). Its message is one line naming the whole command, so it can be shown or spoken. NOCA's
+last lines of output, scrubbed of secrets, go in ``detail`` and in a note (``add_note``), which tracebacks in the
+logs include and the setup steps print, because the reason a step failed is usually above NOCA's last line (seen
+live: a failed ``vm create`` whose last line was only ``exit status 255``).
+
+Services on a target (verified against NOCA's CLI README): ``noca vm services start NAME`` starts or puts right the
+active bundle without new credentials, is idempotent, and waits for authenticated readiness; ``noca vm services
+status NAME --output json`` gives ``state``: running, degraded (desktop capture unavailable; terminal work still
+runs), partial, stopped, conflict, unreachable, or error.
 """
 
 from __future__ import annotations
@@ -26,17 +38,23 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..util.procs import Done, run, which
+from ..util.redact import scrub
 
 log = logging.getLogger(__name__)
 
 _VM_NAME = re.compile(r"\b(vm-[a-z0-9][a-z0-9-]*)\b")
 _URL = re.compile(r"https?://[^\s\"'<>]+")
+_AGENT_ERROR = re.compile(r"\bnoca-agent: ([a-z][a-z0-9_]*): ?([^\n]*)")
+_ERROR_LINE = re.compile(r"^Error:\s*(.+)$")
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_SESSION_UP = ("session_running", "session_exists")  # "a Lite session is already running": what start wants
+DETAIL_LINES = 25  # NOCA's last lines kept in an error; vm create prints about 25 when it succeeds
 
 
 class NocaError(RuntimeError):
-    def __init__(self, message: str, *, code: str = "", exit_code: int = 0) -> None:
+    def __init__(self, message: str, *, code: str = "", exit_code: int = 0, detail: str = "") -> None:
         super().__init__(message)
-        self.code, self.exit_code = code, exit_code
+        self.code, self.exit_code, self.detail = code, exit_code, detail
 
 
 @dataclass(frozen=True)
@@ -59,9 +77,7 @@ class Noca:
     def call(self, *args: str, timeout: float = 300, stdin: str | None = None, check: bool = True) -> Done:
         done = self._run([self.binary, *args], timeout=timeout, stdin=stdin, env=self.env)
         if check and not done.ok:
-            code, message = _error_of(done.out) or ("", done.last_line())
-            raise NocaError(f"`noca {' '.join(args[:3])}` failed: {message or 'no output'}", code=code,
-                            exit_code=done.code)
+            raise _failure(done, f"`noca {_shown(args)}` failed (exit {done.code})")
         return done
 
     # Router -----------------------------------------------------------------------------------------------------
@@ -105,6 +121,20 @@ class Noca:
         names = _VM_NAME.findall(done.out + "\n" + done.err)
         return names[-1] if names else "local"
 
+    def services_start(self, target: str) -> None:
+        """Start NOCA's services on ``target`` (a VM name, or ``local``); NOCA returns once they answer."""
+        self.call("vm", "services", "start", target, timeout=600)
+
+    def services_state(self, target: str) -> str:
+        """How NOCA's services on ``target`` are (``running``, ``degraded``, ``stopped``, ...); "" if unknown."""
+        done = self.call("vm", "services", "status", target, "--output", "json", check=False, timeout=120)
+        result = _last_json(done.out) or _last_json(done.err)
+        if isinstance(result, dict):
+            data = result["data"] if isinstance(result.get("data"), dict) else result
+            return str(data.get("state") or result.get("state") or "").strip().lower()
+        match = re.search(r"(?im)\bstate:\s*([a-z]+)", f"{done.out}\n{done.err}")
+        return match.group(1).lower() if match else ""
+
     def sandbox_exists(self, name: str) -> bool:
         return self.call("sandbox", "info", name, check=False, timeout=60).ok
 
@@ -117,14 +147,14 @@ class Noca:
 
     # Lite -----------------------------------------------------------------------------------------------------
     def session_start(self, sandbox: str) -> None:
+        """Make sure a Lite session runs on ``sandbox``; one that's already running is what we want."""
         done = self.call("task", "session", "start", sandbox, check=False, timeout=120)
         if done.ok:
             return
-        code = (_error_of(done.out) or ("", ""))[0]
-        if code in ("session_running", "session_exists"):
+        code = (_error_of(done) or ("", ""))[0]
+        if code in _SESSION_UP or _mentions(done, _SESSION_UP):
             return
-        raise NocaError(f"A Lite session on {sandbox} couldn't start: {done.last_line()}", code=code,
-                        exit_code=done.code)
+        raise _failure(done, f"A Lite session on {sandbox} couldn't start (exit {done.code})")
 
     def send(self, sandbox: str, service: str, method: str, path: str, body: Any = None, *,
              timeout: int = 120) -> LiteResponse:
@@ -133,11 +163,10 @@ class Noca:
         if body is not None:
             args += ["--json", json.dumps(body)]
         done = self.call(*args, check=False, timeout=timeout + 60)
+        if not done.ok:  # the summary leaves out --json: the body can be a whole file
+            raise _failure(done, f"`noca task send {sandbox} --service {service} {method} {path}` failed "
+                                 f"(exit {done.code})")
         result = _last_json(done.out)
-        if not done.ok:
-            code, message = _error_of(done.out) or ("", done.last_line())
-            raise NocaError(message or f"`noca task send` failed with exit {done.code}.", code=code,
-                            exit_code=done.code)
         data = result.get("data", result) if isinstance(result, dict) else {}
         if not isinstance(data, dict) or "status_code" not in data:
             raise NocaError("`noca task send` printed something Qwen can't read; see docs/HANDOFF.md.",
@@ -163,7 +192,7 @@ def _last_json(text: str) -> Any:
     return found
 
 
-def _error_of(text: str) -> tuple[str, str] | None:
+def _json_error(text: str) -> tuple[str, str] | None:
     result = _last_json(text)
     if not isinstance(result, dict):
         return None
@@ -173,6 +202,60 @@ def _error_of(text: str) -> tuple[str, str] | None:
     if isinstance(error, str):
         return error, error
     return None
+
+
+def _error_of(done: Done) -> tuple[str, str] | None:
+    """NOCA's error code and message: from a JSON result on either stream, else from the text form commands
+    print without ``-o json`` (``Error: noca-agent: session_running: session_running``)."""
+    for text in (done.out, done.err):
+        if found := _json_error(text):
+            return found
+    for text in (done.err, done.out):
+        if matches := _AGENT_ERROR.findall(_ANSI.sub("", text)):
+            code, message = matches[-1]
+            return code, message.strip() or code
+    return None
+
+
+def _mentions(done: Done, words: Sequence[str]) -> bool:
+    return re.search(rf"\b(?:{'|'.join(map(re.escape, words))})\b", f"{done.out}\n{done.err}") is not None
+
+
+def _lines(text: str) -> list[str]:
+    """Printable lines: colours removed, a progress bar's \\r redraws reduced to their last state."""
+    lines = (line.rsplit("\r", 1)[-1].strip() for line in _ANSI.sub("", text).splitlines())
+    return [line for line in lines if line]
+
+
+def _headline(done: Done) -> str:
+    """The line that says what went wrong: the last ``Error:`` line, else the last line."""
+    for text in (done.err, done.out):
+        for line in reversed(_lines(text)):
+            if match := _ERROR_LINE.match(line):
+                return match.group(1)
+    return done.last_line()
+
+
+def _failure(done: Done, summary: str) -> NocaError:
+    """A one-line ``NocaError`` saying what failed and why, with what NOCA printed before it gave up as a note."""
+    code, message = _error_of(done) or ("", _headline(done))
+    message = " ".join(message.split())[:300]
+    output = _lines(done.out) + _lines(done.err)
+    shown = [line if len(line) <= 300 else line[:297] + "..." for line in output[-DETAIL_LINES:]]
+    if shown and shown[-1] in (message, f"Error: {message}"):
+        shown.pop()  # already in the message
+    detail = scrub("\n".join((["..."] if shown and len(output) > DETAIL_LINES else []) + shown))
+    error = NocaError(scrub(f"{summary}: {message}" if message else f"{summary}, with no output."), code=code,
+                      exit_code=done.code, detail=detail)
+    if detail:
+        error.add_note(f"NOCA printed:\n{detail}")
+    return error
+
+
+def _shown(args: Sequence[str]) -> str:
+    """The command as typed, with long values (a JSON body, a file) shortened."""
+    parts = (arg if len(arg) <= 80 else arg[:77] + "..." for arg in args)
+    return " ".join(part if part and not re.search(r"[\s'\"]", part) else json.dumps(part) for part in parts)
 
 
 def quote_args(args: Sequence[str]) -> str:

@@ -33,7 +33,20 @@ cd "$here"
 if [ "$run_tests" = 1 ]; then
   swift test
 fi
-swift build -c release --arch arm64
+# The app uses no SwiftUI macros: with the macOS 27 SDK, @State and the other SwiftUI macros need a plugin that only
+# Xcode has (see PersonaForm in Sources/Qwen/PersonasView.swift). If one slips back in, say so plainly.
+build_log="$(mktemp "${TMPDIR:-/tmp}/qwen-build.XXXXXX")"
+if ! swift build -c release --arch arm64 2>&1 | tee "$build_log"; then
+  if grep -q "plugin for module 'SwiftUIMacros' not found" "$build_log"; then
+    echo "" >&2
+    echo "The errors above come from a SwiftUI macro (such as @State) that needs Xcode's SwiftUIMacros plugin, which" >&2
+    echo "Apple's command line tools don't include. Keep that state in an ObservableObject held by @StateObject" >&2
+    echo "instead (see PersonaForm in Sources/Qwen/PersonasView.swift), or install Xcode." >&2
+  fi
+  rm -f "$build_log"
+  exit 1
+fi
+rm -f "$build_log"
 binary="$(swift build -c release --arch arm64 --show-bin-path)/Qwen"
 [ -x "$binary" ] || { echo "swift build didn't leave a Qwen executable at $binary." >&2; exit 1; }
 

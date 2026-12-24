@@ -85,17 +85,16 @@ struct Caption: View {
 
 struct HomeView: View {
     @ObservedObject var model: AppModel
-    @State private var typed = ""
-    @State private var answers: [String: String] = [:]
+    @StateObject private var form = HomeForm()  // not @State: see PersonaForm in PersonasView.swift
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                TextField("Type to Qwen", text: $typed)
+                TextField("Type to Qwen", text: $form.typed)
                     .textFieldStyle(.roundedBorder)
-                    .onSubmit { model.send(typed); typed = "" }
-                Button("Send") { model.send(typed); typed = "" }
-                    .disabled(typed.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .onSubmit { model.send(form.typed); form.typed = "" }
+                Button("Send") { model.send(form.typed); form.typed = "" }
+                    .disabled(form.typed.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             if let summary = model.summary {
                 ForEach(summary.approvals) { approval in
@@ -113,12 +112,12 @@ struct HomeView: View {
                         Text(project.title).font(.headline)
                         Text(project.question).font(.callout)
                         HStack {
-                            TextField("Your answer", text: Binding(get: { answers[project.id, default: ""] },
-                                                                   set: { answers[project.id] = $0 }))
+                            TextField("Your answer", text: Binding(get: { form.answers[project.id, default: ""] },
+                                                                   set: { form.answers[project.id] = $0 }))
                                 .textFieldStyle(.roundedBorder)
                             Button("Answer") {
-                                model.answer(project.id, answers[project.id, default: ""])
-                                answers[project.id] = ""
+                                model.answer(project.id, form.answers[project.id, default: ""])
+                                form.answers[project.id] = ""
                             }
                         }
                     }
@@ -143,6 +142,13 @@ struct HomeView: View {
             }
         }
     }
+}
+
+/// What's typed in the Home tab: a message, and answers to projects' questions (an object, not `@State`: see
+/// PersonaForm in PersonasView.swift).
+final class HomeForm: ObservableObject {
+    @Published var typed = ""
+    @Published var answers: [String: String] = [:]
 }
 
 struct RoleRow: View {

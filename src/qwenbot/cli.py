@@ -211,8 +211,9 @@ def _noca(home: Home, args: argparse.Namespace, out: Out) -> int:
     from .noca.targets import Targets
 
     settings = settings_module.load(home)
-    targets = Targets(lambda: settings_module.load(home), home.noca_state)
-    steps = run_setup(home, Noca(), targets, tag=args.tag, say=out,
+    noca = Noca()
+    targets = Targets(lambda: settings_module.load(home), home.noca_state, noca=noca)
+    steps = run_setup(home, noca, targets, tag=args.tag, say=out,
                       gateway_url=f"http://127.0.0.1:{settings.models.gateway_port}")
     failed = [step for step in steps if not step.ok]
     out("NOCA is set up." if not failed else f"{len(failed)} step(s) didn't finish; run `qwenbot noca setup` again "

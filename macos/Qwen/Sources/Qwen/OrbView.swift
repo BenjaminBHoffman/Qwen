@@ -7,19 +7,14 @@ import SwiftUI
 struct OrbView: View {
     @ObservedObject var model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var dynamics = OrbDynamics()
-    @State private var lastTime: Double = 0
+    @StateObject private var motion = OrbMotion()  // not @State: see PersonaForm in PersonasView.swift
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: false)) { context in
             let time = context.date.timeIntervalSinceReferenceDate
             Canvas { canvas, size in
+                motion.advance(to: time, level: model.level)
                 draw(in: &canvas, size: size, time: time)
-            }
-            .onChange(of: time) { _, now in
-                let dt = lastTime == 0 ? 0 : now - lastTime
-                lastTime = now
-                dynamics.feed(level: model.level, dt: dt)
             }
         }
         .accessibilityElement()
@@ -30,7 +25,7 @@ struct OrbView: View {
     }
 
     private func draw(in canvas: inout GraphicsContext, size: CGSize, time: Double) {
-        let frame = dynamics.frame(mode: model.orbMode, time: time, reduceMotion: reduceMotion)
+        let frame = motion.dynamics.frame(mode: model.orbMode, time: time, reduceMotion: reduceMotion)
         let center = CGPoint(x: size.width / 2, y: size.height / 2)
         let full = min(size.width, size.height) / 2 * 0.82
         let radius = full * frame.radius
@@ -76,5 +71,19 @@ struct OrbView: View {
                               style: StrokeStyle(lineWidth: 2, lineCap: .round))
             }
         }
+    }
+}
+
+/// The orb's motion from one frame to the next, kept by @StateObject so it lasts while the view is rebuilt. Nothing is
+/// @Published: the timeline redraws the orb every frame anyway, and the drawing advances it, the way Apple's
+/// TimelineView and Canvas samples keep a particle system. Drawing twice at the same time changes nothing.
+final class OrbMotion: ObservableObject {
+    private(set) var dynamics = OrbDynamics()
+    private var lastTime: Double = 0
+
+    func advance(to time: Double, level: Double) {
+        let dt = lastTime == 0 ? 0 : time - lastTime
+        lastTime = time
+        dynamics.feed(level: level, dt: dt)
     }
 }
