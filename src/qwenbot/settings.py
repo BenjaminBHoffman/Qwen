@@ -47,20 +47,30 @@ def _brain() -> ModelSettings:
 
 
 def _orchestrator() -> ModelSettings:
-    return ModelSettings("unsloth/Muse-Glimmer-1.5-30B-GGUF", "UD-Q4_K_XL", 65536, "high", 18.5)
+    return ModelSettings("meta-models/Muse-Glimmer-1.5-30B-GGUF", "INT4-Q4_K", 65536, "high", 21.0)
 
 
 def _coder() -> ModelSettings:
-    return ModelSettings("prithivMLmods/NVIDIA-Nemotron-Labs-Cascade-3-30B-A3B-GGUF", "Q4_K_M", 65536, "on", 26.5)
+    # Empty: the orchestrator's model (Glimmer) writes the code (decision 19). To try a separate coder again, set
+    # source and quant (for example prithivMLmods/NVIDIA-Nemotron-Labs-Cascade-3-30B-A3B-GGUF and Q4_K_M).
+    return ModelSettings("", "", 65536, "", 26.5)
+
+
+ENGINES = ("auto", "splash", "llama.cpp")
 
 
 @dataclass
 class Models:
     budget_gb: float = 46.0
+    engine: str = "auto"
     brain: ModelSettings = field(default_factory=_brain)
     orchestrator: ModelSettings = field(default_factory=_orchestrator)
     coder: ModelSettings = field(default_factory=_coder)
     gateway_port: int = 47610
+
+    @property
+    def separate_coder(self) -> bool:
+        return bool(self.coder.source.strip() and self.coder.quant.strip())
 
 
 @dataclass
@@ -94,6 +104,8 @@ class Noca:
 
 @dataclass
 class Voice:
+    engine: str = "neural-engine"
+    speech_server_port: int = 47640
     stt: str = "auto"
     parakeet_model: str = "mlx-community/parakeet-tdt-0.6b-v3"
     whisper_model: str = "base.en"
@@ -104,6 +116,9 @@ class Voice:
     wake_threshold: float = 0.5
     wake_sounds_like: str = "kwen wake up"
     follow_up_seconds: float = 8.0
+    smart_turn: bool = True
+    design_model: str = "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit"
+    voice_id_threshold: float = 0.55
 
 
 @dataclass
@@ -137,12 +152,20 @@ class Settings:
             raise SettingsError("port and models.gateway_port must be between 1024 and 65535.")
         if not 8 <= self.models.budget_gb <= 512:
             raise SettingsError("models.budget_gb must be between 8 and 512.")
+        if self.models.engine not in ENGINES:
+            raise SettingsError(f"models.engine must be one of {', '.join(ENGINES)}.")
+        if self.voice.engine not in ("neural-engine", "gpu"):
+            raise SettingsError("voice.engine must be neural-engine or gpu.")
+        if not 0 < self.voice.voice_id_threshold < 1:
+            raise SettingsError("voice.voice_id_threshold must be between 0 and 1.")
         if self.noca.mac_approval not in ("each_time", "once_per_project"):
             raise SettingsError("noca.mac_approval must be each_time or once_per_project.")
         if not 0 < self.voice.wake_threshold < 1:
             raise SettingsError("voice.wake_threshold must be between 0 and 1.")
         for role in ("brain", "orchestrator", "coder"):
             model: ModelSettings = getattr(self.models, role)
+            if role == "coder" and not self.models.separate_coder:
+                continue
             if not 2048 <= model.context <= 1_048_576:
                 raise SettingsError(f"models.{role}.context must be between 2048 and 1048576.")
         return self
@@ -252,10 +275,11 @@ def render(s: Settings) -> str:
         f"searxng_url: {q(s.searxng_url)}  # local web search the orchestrator uses for docs\n"
         "models:\n"
         f"  budget_gb: {s.models.budget_gb:g}                # memory the models may use together on this Mac\n"
+        f"  engine: {q(s.models.engine)}               # auto (Splash, else llama.cpp), splash, or llama.cpp\n"
         f"  gateway_port: {s.models.gateway_port}           # the one local endpoint every model call goes through\n"
         + model("brain", s.models.brain, "Qwen4-35B-A3B: conversation; effort off for quick replies")
-        + model("orchestrator", s.models.orchestrator, "Muse Glimmer 1.5: design, plans, review")
-        + model("coder", s.models.coder, "Nemotron-Labs Cascade-3: writes the code")
+        + model("orchestrator", s.models.orchestrator, "Muse Glimmer 1.5: design, plans, review, and the code")
+        + model("coder", s.models.coder, "empty: Glimmer codes; or a separate coder, such as Cascade-3")
         + "lifecycle:\n"
         f"  doze_after_minutes: {s.lifecycle.doze_after_minutes:g}\n"
         f"  sleep_after_minutes: {s.lifecycle.sleep_after_minutes:g}\n"
@@ -274,6 +298,8 @@ def render(s: Settings) -> str:
         f"  mac_approval: {q(s.noca.mac_approval)}   # each_time or once_per_project\n"
         f"  vm_cpus: {s.noca.vm_cpus}\n  vm_memory_gb: {s.noca.vm_memory_gb}\n  vm_disk_gb: {s.noca.vm_disk_gb}\n"
         "voice:\n"
+        f"  engine: {q(s.voice.engine)}      # neural-engine (speech-swift's server) or gpu (in-process)\n"
+        f"  speech_server_port: {s.voice.speech_server_port}\n"
         f"  stt: {q(s.voice.stt)}                  # auto (Parakeet, else Whisper), parakeet, or whisper\n"
         f"  parakeet_model: {q(s.voice.parakeet_model)}\n  whisper_model: {q(s.voice.whisper_model)}\n"
         f"  tts: {q(s.voice.tts)}\n  kokoro_model: {q(s.voice.kokoro_model)}\n"
@@ -282,6 +308,9 @@ def render(s: Settings) -> str:
         f"  wake_sounds_like: {q(s.voice.wake_sounds_like)}   # how macOS's voices are asked to say the phrase "
         "when training (some spell \"Qwen\" out)\n"
         f"  follow_up_seconds: {s.voice.follow_up_seconds:g}\n"
+        f"  smart_turn: {str(s.voice.smart_turn).lower()}          # Smart Turn decides when you've finished\n"
+        f"  design_model: {q(s.voice.design_model)}\n"
+        f"  voice_id_threshold: {s.voice.voice_id_threshold:g}   # how close a voice must be to your voiceprint\n"
         "remote:\n"
         f"  enabled: {str(s.remote.enabled).lower()}             # phones and PCs over Tailscale Serve\n"
         f"  allowed_logins: {logins}\n"

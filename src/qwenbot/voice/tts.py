@@ -194,6 +194,42 @@ class PersonaSpeaker:
             self.cloner.unload(timeout)
 
 
+class VoiceDesigner:
+    """A new voice from a description, with Qwen3-TTS VoiceDesign through mlx-audio (decision 25): the description
+    goes in ``instruct`` (verified: mlx-audio's Qwen3-TTS takes ``text``, ``instruct`` and ``language``), and the
+    result becomes the persona's voice clip, which the cloning voice then keeps consistent from sentence to sentence.
+
+    It loads only while designing (about 2.3 GB at 8-bit) and is let go afterwards, so it never competes with the
+    language models for long."""
+
+    def __init__(self, model_name: str, *, loader: Callable[[str], Any] | None = None) -> None:
+        self.model_name = model_name
+        self._loader = loader
+
+    def design(self, description: str, text: str, *, language: str = "English") -> bytes:
+        if self._loader is not None:
+            model = self._loader(self.model_name)
+        else:
+            from mlx_audio.tts.utils import load_model  # type: ignore[import-not-found]
+
+            model = load_model(self.model_name)
+        try:
+            samples: list[float] = []
+            rate = RATE
+            for result in model.generate(text=text, instruct=description, language=language):
+                audio = result.audio
+                rate = int(getattr(result, "sample_rate", 0) or rate)
+                samples.extend(float(value) for value in (audio.tolist() if hasattr(audio, "tolist") else audio))
+            if not samples:
+                raise RuntimeError("the voice designer returned no audio")
+            return wav_bytes(samples, rate=rate)
+        finally:
+            del model
+            from .speech import release_memory
+
+            release_memory()
+
+
 def choose(tts: str, *, model_name: str, voice: str, speed: float, cloning_model: str = "",
            installed: Callable[[str], bool] | None = None) -> PersonaSpeaker | None:
     have = installed or (lambda module: importlib.util.find_spec(module) is not None)

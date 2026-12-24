@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -53,21 +54,45 @@ class Verdict:
     question: str = ""
 
 
+class _Counted:
+    """The client, counting every reply's tokens against the project (for the coder comparison and the tab)."""
+
+    def __init__(self, client: Client, count: Callable[[int], None]) -> None:
+        self.client, self.count = client, count
+
+    def chat(self, role: str, messages: Any, **options: Any) -> Reply:
+        reply = self.client.chat(role, messages, **options)
+        usage = getattr(reply, "usage", None) or {}
+        total = usage.get("total_tokens") or (int(usage.get("prompt_tokens") or 0) +
+                                              int(usage.get("completion_tokens") or 0))
+        self.count(int(total or 0))
+        return reply
+
+
 class Orchestrator:
     def __init__(self, client: Client, store: Store, gate: Gate, events: EventFeed, *, max_milestones: int = 12,
                  review_rounds: int = 3, coder_turns: int = 60, command_timeout: int = 300,
                  search: Callable[[str], str] | None = None,
-                 deliver: Callable[[Project], str] | None = None) -> None:
-        self.client, self.store, self.gate, self.events = client, store, gate, events
+                 deliver: Callable[[Project], str] | None = None, coder_role: str = "coder") -> None:
+        self.base_client, self.store, self.gate, self.events = client, store, gate, events
+        self.client: Client = client
+        self.coder_role = coder_role
         self.max_milestones, self.review_rounds = max_milestones, review_rounds
         self.coder_turns, self.command_timeout = coder_turns, command_timeout
         self.search, self.deliver = search, deliver
 
     # The whole project -------------------------------------------------------------------------------------------
     def run(self, project_id: str, workspace: Any, *, stop: threading.Event) -> str:
+        self.client = _Counted(self.base_client, lambda count: self.store.add_tokens(project_id, count))
+        try:
+            return self._run(project_id, workspace, stop=stop)
+        finally:
+            self.client = self.base_client
+
+    def _run(self, project_id: str, workspace: Any, *, stop: threading.Event) -> str:
         project = self._project(project_id)
         if project.status == "queued":
-            self.store.update(project.id, status="designing", phase="Designing")
+            self.store.update(project.id, status="designing", phase="Designing", started=time.time())
             self._say(project, f"I'm starting on {project.title}: designing it first.", speak=False)
             project = self._project(project_id)
         if project.status == "designing":
@@ -145,7 +170,8 @@ class Orchestrator:
         self.store.update_milestone(project.id, idx, status="building")
         coder = Coder(self.client, lambda kind, text, detail: self.store.log(project.id, idx, "coder", kind, text,
                                                                              detail),
-                      turns=self.coder_turns, command_timeout=self.command_timeout)
+                      turns=self.coder_turns, command_timeout=self.command_timeout,
+                      role=project.coder or self.coder_role)
         done_before = "\n".join(f"- {m.title}: {m.summary[:200]}" for m in project.milestones
                                 if m.status == "done")
         feedback = f"The owner said: {project.answer}" if project.answer else ""
@@ -223,7 +249,7 @@ class Orchestrator:
                                    "\n</data>"}], stop, purpose="summary").content.strip()
         except ModelError:
             summary = f"{project.title} is finished."
-        self.store.update(project.id, status="done", phase="Finished", error=", ".join(failing))
+        self.store.update(project.id, status="done", phase="Finished", error=", ".join(failing), finished=time.time())
         self._say(project, summary or f"{project.title} is finished.")
         if self.deliver is not None:
             self._offer_delivery(project, stop)

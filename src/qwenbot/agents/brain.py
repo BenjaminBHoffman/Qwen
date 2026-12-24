@@ -71,6 +71,8 @@ class Brain:
         self.memory_file, self._brain_ready, self._now = memory_file, brain_ready, now
         self._history: list[list[dict[str, Any]]] = []
         self._lock = threading.Lock()
+        self._turn = threading.local()
+        self.voice_check: Callable[[bytes], tuple[bool, str]] | None = None
 
     def forget_conversation(self) -> None:
         with self._lock:
@@ -78,8 +80,9 @@ class Brain:
 
     # The turn ---------------------------------------------------------------------------------------------------
     def converse_stream(self, text: str, *, spoken: bool = True, device: str | None = None,
-                        recognized_ms: float | None = None, cancel: threading.Event | None = None
-                        ) -> Iterator[dict[str, Any]]:
+                        recognized_ms: float | None = None, cancel: threading.Event | None = None,
+                        audio: bytes = b"") -> Iterator[dict[str, Any]]:
+        self._turn.spoken, self._turn.audio = spoken and device is None, audio
         began = time.monotonic()
         first: float | None = None
         if not self._brain_ready():
@@ -229,6 +232,11 @@ class Brain:
         return f"Cancelled {item.title}."
 
     def _tool_approve(self, id: str) -> str:  # noqa: A002 - the model's argument name
+        if getattr(self._turn, "spoken", False) and self.voice_check is not None:
+            ok, reason = self.voice_check(getattr(self._turn, "audio", b""))
+            if not ok:
+                return (f"Not approved: {reason} Tell the owner to approve it in the app or on a paired device "
+                        "instead.")
         return "Approved." if self.gate.decide(id.strip(), True, by="voice") else "Nothing is waiting with that id."
 
     def _tool_decline(self, id: str) -> str:  # noqa: A002

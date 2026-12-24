@@ -17,7 +17,10 @@ from ..devices import RemoteError, device_cookie, tailscale_hostname
 from ..personas import BUILTIN_VOICES
 from ..util.procs import run, which
 from ..voice import wsproto
+from ..voice.speech import SpeechError, to_wav16k
+from ..voice.voiceid import VoiceIDError
 from ..voice.stream import AudioSession
+from ..work import compare
 from .core import Core
 from .http import HttpError, Request, Response, Router, Server
 
@@ -68,6 +71,7 @@ class Api:
             ("GET", "/api/projects/<pid>", self.project),
             ("POST", "/api/projects/<pid>/<action>", self.project_action),
             ("POST", "/api/approvals/<aid>", self.decide),
+            ("POST", "/api/coders/compare", self.compare), ("GET", "/api/coders/compare/<group>", self.compare_report),
             ("POST", "/api/notices/<eid>/ack", self.ack),
             ("GET", "/api/personas", self.personas), ("POST", "/api/personas", self.save_persona),
             ("POST", "/api/personas/<slug>/use", self.use_persona),
@@ -75,6 +79,9 @@ class Api:
             ("POST", "/api/personas/<slug>/delete", self.delete_persona),
             ("POST", "/api/personas/<slug>/clip", self.persona_clip),
             ("GET", "/api/personas/<slug>/preview", self.preview),
+            ("POST", "/api/personas/<slug>/design", self.design_voice),
+            ("GET", "/api/voiceid", self.voiceid), ("POST", "/api/voiceid/enroll", self.voiceid_enroll),
+            ("POST", "/api/voiceid/delete", self.voiceid_delete),
             ("GET", "/api/plugins", self.plugins), ("POST", "/api/plugins", self.add_plugin),
             ("POST", "/api/plugins/<name>/<action>", self.plugin_action),
             ("GET", "/api/devices", self.devices), ("POST", "/api/devices/pair", self.pair),
@@ -162,6 +169,23 @@ class Api:
             raise HttpError(404, f"Projects can't {action}.")
         return {"ok": True}
 
+    def compare(self, request: Request) -> dict[str, Any]:
+        body = request.json()
+        coders = body.get("coders") or ["glimmer", "qwen4"]
+        try:
+            group = compare.start(self.core.runner, str(body.get("title") or "Comparison"),
+                                  str(body.get("brief") or ""), [str(c) for c in coders],
+                                  separate_available=self.core.settings.models.separate_coder)
+        except compare.CompareError as exc:
+            raise HttpError(400, str(exc)) from None
+        return {"group": group}
+
+    def compare_report(self, request: Request) -> dict[str, Any]:
+        try:
+            return compare.report(self.core.store, request.params["group"])
+        except compare.CompareError as exc:
+            raise HttpError(404, str(exc)) from None
+
     def decide(self, request: Request) -> dict[str, Any]:
         approved = bool(request.json().get("approved"))
         if not self.core.gate.decide(request.params["aid"], approved, by="app"):
@@ -218,6 +242,35 @@ class Api:
         if audio is None:
             raise HttpError(503, "The voice is still loading; try again in a moment.")
         return Response(200, audio, "audio/wav")
+
+    def design_voice(self, request: Request) -> dict[str, Any]:
+        description = str(request.json().get("description") or "")
+        try:
+            persona = self.core.personas.design_voice(request.params["slug"], description, self.core.designer)
+        except ImportError:
+            raise HttpError(503, "The voice designer needs mlx-audio; run the installer again.") from None
+        except (RuntimeError, OSError) as exc:
+            raise HttpError(502, f"The voice couldn't be designed: {exc}") from None
+        if persona.slug == self.core.settings.persona:
+            self.core.use_persona(persona.slug)
+        return persona.public(self.core.home)
+
+    # Voice ID ---------------------------------------------------------------------------------------------------
+    def voiceid(self, request: Request) -> dict[str, Any]:
+        return self.core.voiceid.status()
+
+    def voiceid_enroll(self, request: Request) -> dict[str, Any]:
+        try:
+            pcm = _pcm16(request.body)
+            return self.core.voiceid.enroll(pcm)
+        except VoiceIDError as exc:
+            raise HttpError(400, str(exc)) from None
+        except SpeechError as exc:
+            raise HttpError(400, f"That recording couldn't be read ({exc}).") from None
+
+    def voiceid_delete(self, request: Request) -> dict[str, Any]:
+        self.core.voiceid.delete()
+        return self.core.voiceid.status()
 
     # Plugins ----------------------------------------------------------------------------------------------------
     def plugins(self, request: Request) -> list[dict[str, Any]]:
@@ -343,6 +396,23 @@ class RemoteRoutes:
         audio = self.core.voice(reply) if reply else None
         return {"heard": heard, "reply": reply, "audio": base64.b64encode(audio).decode() if audio else ""}
 
+    def compare(self, request: Request) -> dict[str, Any]:
+        body = request.json()
+        coders = body.get("coders") or ["glimmer", "qwen4"]
+        try:
+            group = compare.start(self.core.runner, str(body.get("title") or "Comparison"),
+                                  str(body.get("brief") or ""), [str(c) for c in coders],
+                                  separate_available=self.core.settings.models.separate_coder)
+        except compare.CompareError as exc:
+            raise HttpError(400, str(exc)) from None
+        return {"group": group}
+
+    def compare_report(self, request: Request) -> dict[str, Any]:
+        try:
+            return compare.report(self.core.store, request.params["group"])
+        except compare.CompareError as exc:
+            raise HttpError(404, str(exc)) from None
+
     def decide(self, request: Request) -> dict[str, Any]:
         body = request.json()
         if not self.core.gate.decide(str(body.get("id") or ""), bool(body.get("approved")),
@@ -356,6 +426,19 @@ def _project(project: Any) -> dict[str, Any]:
     return {"id": project.id, "title": project.title, "status": project.status, "phase": project.phase,
             "paused": project.paused, "done": done, "total": total, "question": project.question,
             "delivered_to": project.delivered_to, "updated": project.updated}
+
+
+def _pcm16(data: bytes) -> bytes:
+    """Any recording as 16 kHz mono 16-bit samples (ffmpeg converts what isn't already that WAV)."""
+    import io
+    import wave
+
+    wav = data if data[:4] == b"RIFF" else to_wav16k(data)
+    with wave.open(io.BytesIO(wav)) as clip:
+        if clip.getframerate() != 16_000 or clip.getnchannels() != 1 or clip.getsampwidth() != 2:
+            with wave.open(io.BytesIO(to_wav16k(data))) as converted:
+                return converted.readframes(converted.getnframes())
+        return clip.readframes(clip.getnframes())
 
 
 def _asset(name: str) -> bytes:

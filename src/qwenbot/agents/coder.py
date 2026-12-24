@@ -82,9 +82,9 @@ class Coder:
     context_chars = 160_000
 
     def __init__(self, client: Client, log_step: Callable[[str, str, str], None], *, turns: int = 60,
-                 command_timeout: int = 300) -> None:
+                 command_timeout: int = 300, role: str = "coder") -> None:
         self.client, self.log_step = client, log_step
-        self.turns, self.command_timeout = turns, command_timeout
+        self.turns, self.command_timeout, self.role = turns, command_timeout, role
 
     def attempt(self, workspace: WorkspaceLike, *, project: str, design: str, milestone: dict[str, Any],
                 feedback: str = "", done_before: str = "", stop: threading.Event | None = None) -> Attempt:
@@ -104,7 +104,7 @@ class Coder:
             if stop is not None and stop.is_set():
                 return Attempt(False, "Stopped.", turn)
             self._compact(messages)
-            reply = self.client.chat("coder", messages, tools=TOOLS, purpose=f"coding {project}", stop=stop)
+            reply = self.client.chat(self.role, messages, tools=TOOLS, purpose=f"coding {project}", stop=stop)
             messages.append(reply.assistant_message())
             if not reply.tool_calls:
                 idle += 1

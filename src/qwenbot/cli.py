@@ -40,6 +40,8 @@ def main(argv: list[str] | None = None, *, out: Out = print) -> int:
     models_sub = models.add_subparsers(dest="models_command", required=True)
     download = models_sub.add_parser("download", help="Download a core's files (resumes if interrupted).")
     download.add_argument("role", nargs="?", default="all", choices=["all", "brain", "orchestrator", "coder"])
+    commands.add_parser("prepare", help="Start each model and speech engine once, so their drafts and voices download "
+                                        "now (the installer runs this).")
     models_sub.add_parser("status", help="Which files are here, and where.")
     noca = commands.add_parser("noca", help="Set up or check NOCA's containment.")
     noca_sub = noca.add_subparsers(dest="noca_command", required=True)
@@ -57,6 +59,15 @@ def main(argv: list[str] | None = None, *, out: Out = print) -> int:
     listen.add_argument("--parent", type=int, default=0, help="stop when this process ends (the app passes itself)")
     old = commands.add_parser("import-old", help="Bring over the old assistant's personas and wake phrase.")
     old.add_argument("path", nargs="?", default="~/assistant-home")
+    coders = commands.add_parser("coders", help="Compare coders on the same brief (Qwen's core must be running).")
+    coders_sub = coders.add_subparsers(dest="coders_command", required=True)
+    compare_cmd = coders_sub.add_parser("compare", help="Build one brief once per coder, then compare them.")
+    compare_cmd.add_argument("title")
+    compare_cmd.add_argument("brief")
+    compare_cmd.add_argument("--with", dest="coders", default="glimmer,qwen4",
+                             help="comma-separated: glimmer, qwen4, separate (default glimmer,qwen4)")
+    report_cmd = coders_sub.add_parser("report", help="The side-by-side report for a comparison.")
+    report_cmd.add_argument("group")
     say = commands.add_parser("say", help="Type something to Qwen (its core must be running).")
     say.add_argument("text")
     project = commands.add_parser("project", help="Start a project without talking.")
@@ -69,7 +80,8 @@ def main(argv: list[str] | None = None, *, out: Out = print) -> int:
     home = Home().ensure()
     try:
         handler = {"serve": _serve, "doctor": _doctor, "models": _models, "noca": _noca, "wakeword": _wakeword,
-                   "import-old": _import_old, "say": _say, "project": _project}[args.command]
+                   "prepare": _prepare,
+                   "import-old": _import_old, "say": _say, "project": _project, "coders": _coders}[args.command]
         return handler(home, args, out)
     except settings_module.SettingsError as exc:
         out(f"Qwen's settings need fixing: {exc}")
@@ -119,7 +131,8 @@ def _models(home: Home, args: argparse.Namespace, out: Out) -> int:
     if args.models_command == "status":
         for spec in specs.values():
             weights = spec.weights()
-            size = sum(p.stat().st_size for p in spec.folder.rglob("*.gguf")) / 1024 ** 3 if weights else 0
+            size = sum(p.stat().st_size for p in spec.folder.rglob("*.gguf")) / 1024 ** 3 if weights and spec.folder \
+                else 0
             out(f"{spec.title}: " + (f"{weights.name} ({size:.1f} GB on disk)" if weights else "not downloaded"))
         return 0
     beside = Path(sys.executable).with_name("hf")
@@ -127,20 +140,68 @@ def _models(home: Home, args: argparse.Namespace, out: Out) -> int:
     if hf is None:
         out("The Hugging Face downloader (hf) isn't installed; run the installer again.")
         return 2
+    if args.role == "coder" and "coder" not in specs:
+        out("No separate coder is set (Glimmer writes the code); set models.coder in qwen.yaml first.")
+        return 2
     roles = list(specs) if args.role == "all" else [args.role]
     for role in roles:
         spec = specs[role]
         out(f"Downloading the {spec.title} ({spec.source}, {spec.quant})...")
-        command = [hf, "download", spec.source, "--local-dir", str(spec.folder)]
+        command = [hf, "download", spec.source]
         for pattern in spec.download_patterns():
             command += ["--include", pattern]
-        spec.folder.mkdir(parents=True, exist_ok=True)
         code = subprocess.call(command)
         if code != 0 or spec.weights() is None:
             out(f"The {spec.title} didn't finish downloading (exit {code}). Run this again to resume it.")
             return 1
         out(f"   {spec.weights().name} is ready.")
+    if args.role == "all":
+        from .voice import turn
+
+        out("Downloading Smart Turn (11 MB), which hears when you've finished speaking...")
+        if subprocess.call([hf, "download", turn.REPO, turn.FILE]) != 0:
+            out("   Smart Turn didn't download; turns will end on silence alone until it does.")
     return 0
+
+
+def _prepare(home: Home, args: argparse.Namespace, out: Out) -> int:
+    """Start each core once on its engine (Splash fetches its DFlash2 drafts the first time), and warm speech-swift's
+    voices, so the first conversation doesn't wait for downloads."""
+    from .models import catalog
+    from .models.server import EngineServer
+    from .voice.neural import NeuralKokoro, NeuralTranscriber, SpeakerEmbedder, SpeechServer
+    from .voice.speech import pcm_wav
+
+    settings = settings_module.load(home)
+    problems = 0
+    for role, spec in catalog.specs(settings, home).items():
+        out(f"Starting the {spec.title} once (the first start downloads its draft model)...")
+        server = EngineServer(spec, home.logs, home.data, preference=settings.models.engine)
+        try:
+            server.start(ready_timeout=1800)
+            out(f"   Ready on {server.engine}." + (f" (Splash couldn't: {server.fallbacks['splash']})"
+                                                   if "splash" in server.fallbacks else ""))
+        except Exception as exc:
+            out(f"   It didn't start: {exc}")
+            problems += 1
+        finally:
+            server.stop()
+    if settings.voice.engine == "neural-engine":
+        speech = SpeechServer(settings.voice.speech_server_port, home.log("speech-server"))
+        if not speech.start(wait=60):
+            out(f"Speech on the Neural Engine isn't available: {speech.problem}")
+        else:
+            out("Warming the Neural Engine voices (the first use downloads them)...")
+            try:
+                NeuralTranscriber(speech).transcribe(pcm_wav(b"\x00\x00" * 16000), "audio/wav")
+                NeuralKokoro(speech).wav("Ready.")
+                SpeakerEmbedder(speech).embed(b"\x00\x00" * 32000)
+                out("   Speech recognition, Kokoro, and voiceprints are ready.")
+            except Exception as exc:
+                out(f"   Not all of them answered yet: {exc}")
+            finally:
+                speech.stop()
+    return 1 if problems else 0
 
 
 # noca ---------------------------------------------------------------------------------------------------------------
@@ -342,6 +403,30 @@ def _project(home: Home, args: argparse.Namespace, out: Out) -> int:
         return 1
     out(f"Started {reply.get('title')} ({reply.get('id')})." if "id" in reply else reply.get("error", ""))
     return 0
+
+
+def _coders(home: Home, args: argparse.Namespace, out: Out) -> int:
+    if args.coders_command == "compare":
+        reply = _call(home, "/api/coders/compare", {"title": args.title, "brief": args.brief,
+                                                    "coders": args.coders.split(",")})
+        if reply is None:
+            out("Qwen's core isn't running; open the Qwen app first.")
+            return 1
+        if "group" not in reply:
+            out(reply.get("error", "The comparison didn't start."))
+            return 1
+        out(f"Queued comparison {reply['group']}. `qwenbot coders report {reply['group']}` shows how it's going.")
+        return 0
+    link = CoreLink(home)
+    try:
+        response = net.request("GET", link._url(f"/api/coders/compare/{args.group}"), timeout=30,
+                               headers={"X-Qwen-Token": home.token()})
+        data = response.json()
+    except (net.NetError, ValueError):
+        out("Qwen's core isn't running; open the Qwen app first.")
+        return 1
+    out(data.get("markdown") or data.get("error", ""))
+    return 0 if response.status == 200 else 1
 
 
 def _call(home: Home, path: str, body: dict[str, Any]) -> dict[str, Any] | None:

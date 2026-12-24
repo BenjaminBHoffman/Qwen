@@ -17,11 +17,21 @@ When one fails, paste the error lines (and `qwenbot doctor`'s output) into the c
 - [ ] NOCA's latest release has CLI archives and `install.sh` (`noca version` works afterwards). If the release has
       none yet, NOCA's docs say to build the CLI from source; tell me and I'll add that path.
 
-## 2. The models
+## 2. The models and engines
+
+- [ ] `qwenbot prepare` starts both cores on Splash (the Plugins tab and `qwenbot doctor` show the engine). If Splash
+      fails, the log `~/qwen-home/data/logs/model-<role>.log` says why, and llama.cpp takes over.
+- [ ] Splash reuses the Hugging Face cache that `qwenbot models download` filled, instead of downloading the models
+      again (watch the disk during `qwenbot prepare`).
+- [ ] Splash accepts `--max-memory 24G`, `--idle-release off`, `--max-context 32K` and `--language-only` (a rejected
+      flag is dropped automatically and named in the doctor), and answers `/health` or `/v1/models` once ready.
+- [ ] Through Splash, Qwen4 honours `"reasoning_effort": "none"` and Glimmer's tool calls come back as tool calls.
+- [ ] Speed on your MacBook: Glimmer's tokens per second in Splash's log while it codes (55-102 on a Mac Studio
+      M4 Max).
 
 - [ ] `qwenbot models status` shows all three. The file names match the quants in `qwen.yaml`:
-      `UD-Q4_K_M` (Qwen4, two files: weights and the n-gram table), `UD-Q4_K_XL` (Glimmer), `Q4_K_M` (Cascade-3,
-      a community GGUF).
+      `UD-Q4_K_M` (Qwen4, two files: weights and the n-gram table) and `INT4-Q4_K` (Glimmer, Meta's own GGUF, with
+      its DFlash2 draft and vision projector).
 - [ ] `~/qwen-home/data/logs/model-brain.log`: llama-server accepts `--load-mode mmap --lazy-mode on
       -ot per_layer_token_embd=CPU` (look for the table marked for lazy reading) and `--spec-type draft-mtp`. If it
       didn't, the core dropped them on its own; `qwenbot doctor` says which.
@@ -55,6 +65,15 @@ When one fails, paste the error lines (and `qwenbot doctor`'s output) into the c
 - [ ] A notification with Approve and Decline appears when an approval goes unanswered for about 20 seconds.
 
 ## 5. Voice
+
+- [ ] `qwenbot doctor` shows speech on the Neural Engine. The first `qwenbot prepare` downloads speech-swift's models.
+- [ ] speech-server knows the `parakeet` transcription alias (`grep parakeet ~/qwen-home/data/logs/core.log`: if it
+      says "doesn't know the parakeet alias", recognition uses `/transcribe`, which may run on the GPU).
+- [ ] Smart Turn: short answers ("yes", "do it") get a reply noticeably sooner than before, and a pause mid-sentence
+      ("make it... blue") doesn't cut you off.
+- [ ] Voice ID: record 12 seconds in the Devices tab, then approve something aloud (it works); have someone else say
+      yes (it refuses and sends them to the app). Adjust `voice.voice_id_threshold` if it's too strict or loose.
+- [ ] Voice design: "Describe a voice" in the Personas tab, then Hear.
 
 - [ ] `qwenbot wakeword train` finishes; "Qwen wake up" wakes it, and its own voice doesn't.
 - [ ] Recording a 10-second clip in the Personas tab, then Hear: the cloned voice plays. Compare how quickly

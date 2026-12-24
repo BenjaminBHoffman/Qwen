@@ -36,6 +36,7 @@ final class AppModel: ObservableObject {
     @Published var plugins: [PluginInfo] = []
     @Published var devices: DevicesInfo?
     @Published var pairing: PairingCode?
+    @Published var voiceID: VoiceIDStatus?
     @Published var busy = false
 
     var onLayoutChange: (() -> Void)?
@@ -215,7 +216,9 @@ final class AppModel: ObservableObject {
         act {
             switch tab {
             case .plugins: self.plugins = try await self.client.get("/api/plugins")
-            case .devices: self.devices = try await self.client.get("/api/devices")
+            case .devices:
+                self.devices = try await self.client.get("/api/devices")
+                self.voiceID = try await self.client.get("/api/voiceid")
             case .personas: self.personas = try await self.client.get("/api/personas")
             case .home: break
             }
@@ -263,6 +266,26 @@ final class AppModel: ObservableObject {
             self.previewPlayer = try AVAudioPlayer(data: data)
             self.previewPlayer?.play()
         }
+    }
+
+    func designVoice(_ slug: String, description: String) {
+        act {
+            _ = try await self.client.post("/api/personas/\(slug)/design", ["description": description],
+                                           as: Ignored.self)
+            self.personas = try await self.client.get("/api/personas")
+        }
+    }
+
+    func enrollVoice(file: URL) {
+        act {
+            let data = try Data(contentsOf: file)
+            _ = try await self.client.upload("/api/voiceid/enroll", data: data, query: [:])
+            self.voiceID = try await self.client.get("/api/voiceid")
+        }
+    }
+
+    func deleteVoiceprint() {
+        act { self.voiceID = try await self.client.post("/api/voiceid/delete", as: VoiceIDStatus.self) }
     }
 
     func pluginAction(_ name: String, _ action: String, _ body: [String: Any] = [:]) {

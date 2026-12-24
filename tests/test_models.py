@@ -15,16 +15,19 @@ from qwenbot.models.client import ModelClient, ModelError, extract_json
 from qwenbot.models.gateway import Gateway
 from qwenbot.models.memory import CRITICAL, NORMAL
 from qwenbot.models.scheduler import ModelBusy, Scheduler
-from qwenbot.models.server import LlamaServer
+from qwenbot.models.server import EngineServer, LlamaServer, ServerError
 from qwenbot.util import net
 
 
-def make_specs(home, ports=None):
-    specs = catalog.specs(settings.Settings(), home)
-    if ports:
-        specs = {role: catalog.Spec(**{**spec.__dict__, "port": ports.get(role, spec.port)})
-                 for role, spec in specs.items()}
-    return specs
+def make_specs(home, ports=None, *, separate_coder=True):
+    """All three cores (a separate coder configured), each reading its files from a folder in the test's home."""
+    configured = settings.Settings()
+    if separate_coder:
+        configured.models.coder = settings.ModelSettings("example/Cascade-3-GGUF", "Q3_K_M", 65536, "on", 24.0)
+    specs = catalog.specs(configured, home)
+    return {role: catalog.Spec(**{**spec.__dict__, "port": (ports or {}).get(role, spec.port),
+                                  "folder_override": home.models / role})
+            for role, spec in specs.items()}
 
 
 class SettingsTests(TempHome):
@@ -63,9 +66,9 @@ class CatalogTests(TempHome):
                      "mmproj-F16.gguf", "mtp-Qwen4-UD-Q4_K_M.gguf", "Qwen4-35B-A3B-UD-Q2_K_XL.gguf"):
             (spec.folder / name).write_bytes(b"")
         self.assertEqual(spec.weights().name, "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf")
-        self.assertEqual(spec.projector().name, "mmproj-F16.gguf")
+        self.assertIsNone(spec.projector(), "the brain is language-only now; Glimmer works NOCA's screens")
         command = spec.command("llama-server")
-        self.assertIn("--mmproj", command)
+        self.assertNotIn("--mmproj", command)
         self.assertIn("--lazy-mode", command)
         self.assertEqual(command[command.index("--host") + 1], "127.0.0.1")
         self.assertNotIn("--lazy-mode", spec.command("llama-server", without=frozenset({"saver"})))
@@ -80,8 +83,39 @@ class CatalogTests(TempHome):
         self.assertEqual(specs["orchestrator"].template_kwargs(), {"reasoning_effort": "high"})
         self.assertEqual(specs["coder"].template_kwargs(), {"enable_thinking": True})
         self.assertEqual(catalog.role_of("noca/planning"), "orchestrator")
-        self.assertEqual(catalog.role_of("noca/general"), "brain")
+        self.assertEqual(catalog.role_of("noca/general"), "orchestrator")
         self.assertIsNone(catalog.role_of("gpt-5"))
+
+    def test_glimmer_codes_unless_a_separate_coder_is_set(self):
+        merged = make_specs(self.home, separate_coder=False)
+        self.assertEqual(sorted(merged), ["brain", "orchestrator"])
+        self.assertEqual(catalog.role_of("coder", merged), "orchestrator")
+        self.assertEqual(catalog.role_of("coder", make_specs(self.home)), "coder")
+
+    def test_glimmers_draft_and_projector_for_llama_cpp(self):
+        spec = make_specs(self.home)["orchestrator"]
+        spec.folder.mkdir(parents=True)
+        for name in ("Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+                     "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"):
+            (spec.folder / name).write_bytes(b"")
+        command = spec.llama_command("llama-server")
+        self.assertEqual(command[command.index("-m") + 1].rsplit("/", 1)[-1], "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
+        self.assertEqual(command[command.index("-md") + 1].rsplit("/", 1)[-1],
+                         "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
+        self.assertIn("draft-dflash2", command)
+        self.assertIn("mmproj-Muse-Glimmer-1.5-30B-INT4.gguf", command[command.index("--mmproj") + 1])
+        self.assertNotIn("-md", spec.llama_command("llama-server", without=frozenset({"speed"})))
+
+    def test_splash_commands_and_request_options(self):
+        specs = make_specs(self.home)
+        brain = specs["brain"].splash_command("splash")
+        self.assertEqual(brain[:4], ["splash", "serve", "--model", "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"])
+        self.assertIn("--language-only", brain)
+        self.assertEqual(brain[brain.index("--max-memory") + 1], "24G")
+        self.assertEqual(specs["brain"].request_options("splash"),
+                         {"temperature": 0.7, "top_p": 0.8, "reasoning_effort": "none"})
+        self.assertEqual(specs["orchestrator"].request_options("splash")["reasoning_effort"], "high")
+        self.assertNotIn("top_k", specs["orchestrator"].request_options("splash"))
 
 
 class ServerFallbackTests(TempHome):
@@ -115,6 +149,38 @@ class ServerFallbackTests(TempHome):
         self.assertEqual(server.dropped, ["speed"])
         self.assertNotIn("--spec-type", launched[-1])
         self.assertIn("--lazy-mode", launched[-1])
+
+    def test_splash_failing_falls_back_to_llama_cpp_once(self):
+        spec = make_specs(self.home)["brain"]
+        started = []
+
+        class Engine:
+            def __init__(self, engine, ok):
+                self.engine, self.ok, self.problem, self.dropped, self.up = engine, ok, "", [], False
+
+            pid = 7
+
+            def running(self):
+                return self.up
+
+            def start(self, ready_timeout=600):
+                started.append(self.engine)
+                if not self.ok:
+                    raise ServerError(f"{self.engine} said no")
+                self.up = True
+
+            def stop(self):
+                self.up = False
+
+        splash, llama = Engine("splash", False), Engine("llama.cpp", True)
+        server = EngineServer(spec, self.home.logs, self.home.data, make={"splash": lambda: splash,
+                                                                          "llama.cpp": lambda: llama})
+        server.start()
+        self.assertEqual((server.engine, started), ("llama.cpp", ["splash", "llama.cpp"]))
+        server.stop()
+        server.start()
+        self.assertEqual(started, ["splash", "llama.cpp", "llama.cpp"], "a failed engine isn't retried this run")
+        self.assertIn("splash said no", server.fallbacks["splash"])
 
 
 class SchedulerTests(TempHome):
@@ -239,6 +305,17 @@ class GatewayTests(TempHome):
         self.assertEqual(self.scheduler.status()["roles"]["orchestrator"]["in_use"], 0)
         self.assertEqual(self.llama.bodies[-1]["top_k"], 64)
 
+    def test_requests_are_shaped_for_splash(self):
+        prepared = self.gateway.prepare("brain", {"model": "brain", "messages": []}, "splash")
+        self.assertEqual(prepared["model"], "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M")
+        self.assertEqual(prepared["reasoning_effort"], "none")
+        self.assertNotIn("chat_template_kwargs", prepared)
+        mine = self.gateway.prepare("orchestrator", {"model": "coder", "reasoning_effort": "low"}, "splash")
+        self.assertEqual(mine["reasoning_effort"], "low")
+        llama = self.gateway.prepare("orchestrator", {"model": "coder", "reasoning_effort": "low"}, "llama.cpp")
+        self.assertEqual(llama["chat_template_kwargs"], {"reasoning_effort": "low"})
+        self.assertNotIn("reasoning_effort", llama)
+
     def test_the_requests_own_options_win(self):
         reply = ModelClient(self.gateway.url).chat("brain", [{"role": "user", "content": "hi"}],
                                                    extra={"chat_template_kwargs": {"reasoning_effort": "low"}})
@@ -276,7 +353,6 @@ class GatewayTests(TempHome):
         worker = threading.Thread(target=background)
         worker.start()
         time.sleep(0.4)
-        self.scheduler.release(self.scheduler.acquire("orchestrator"))
         self.scheduler.set_presence("awake")
         lease = self.scheduler.acquire("brain", urgent=True, preemptible=False, timeout=5)
         worker.join(5)

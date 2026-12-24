@@ -71,15 +71,31 @@ class Gateway:
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
-    def prepare(self, role: str, body: dict[str, Any]) -> dict[str, Any]:
+    def engine_of(self, role: str) -> str:
+        return str(getattr(self.scheduler.servers.get(role), "engine", "") or "llama.cpp")
+
+    def prepare(self, role: str, body: dict[str, Any], engine: str = "llama.cpp") -> dict[str, Any]:
+        """The request as the serving engine wants it: its model name, and the role's reasoning effort and
+        sampling where the request doesn't set them (the request's own values win)."""
         spec = self.specs[role]
         prepared = dict(body)
-        prepared["model"] = role
-        kwargs = dict(spec.template_kwargs())
-        kwargs.update(body.get("chat_template_kwargs") or {})
-        if kwargs:
-            prepared["chat_template_kwargs"] = kwargs
-        for key, value in spec.sampling().items():
+        defaults = spec.request_options(engine)
+        if engine == "splash":
+            prepared["model"] = spec.hub_model
+            kwargs = prepared.pop("chat_template_kwargs", None) or {}
+            if "reasoning_effort" not in prepared and kwargs.get("reasoning_effort"):
+                effort = str(kwargs["reasoning_effort"])
+                prepared["reasoning_effort"] = "none" if effort in ("off", "none") else effort
+        else:
+            prepared["model"] = role
+            kwargs = dict(defaults.pop("chat_template_kwargs", {}) or {})
+            if "reasoning_effort" in prepared:
+                kwargs.pop("enable_thinking", None)
+                kwargs["reasoning_effort"] = prepared.pop("reasoning_effort")
+            kwargs.update(body.get("chat_template_kwargs") or {})
+            if kwargs:
+                prepared["chat_template_kwargs"] = kwargs
+        for key, value in defaults.items():
             prepared.setdefault(key, value)
         return prepared
 
@@ -97,7 +113,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True})
         elif self.path == "/v1/models":
             self._json(200, {"object": "list", "data": [{"id": role, "object": "model", "owned_by": "qwen",
-                                                          "title": self.owner.specs[role].title} for role in ROLES]})
+                                                          "title": self.owner.specs[role].title}
+                                                         for role in ROLES if role in self.owner.specs]})
         elif self.path == "/status":
             self._json(200, self.owner.scheduler.status())
         else:
@@ -124,8 +141,8 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._error(400, "The body must be a JSON object.")
             return
-        role = role_of(str(body.get("model") or ""))
-        if role is None:
+        role = role_of(str(body.get("model") or ""), self.owner.specs)
+        if role is None or role not in self.owner.specs:
             self._error(404, f"No model called {body.get('model')!r}; use brain, orchestrator, or coder.")
             return
         urgent = self.headers.get("X-Qwen-Urgent") == "1"
@@ -137,7 +154,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._error(503, str(exc), kind="qwen_busy")
             return
         try:
-            self._forward(role, path, self.owner.prepare(role, body), lease)
+            self._forward(role, path, self.owner.prepare(role, body, self.owner.engine_of(role)), lease)
         finally:
             self.owner.scheduler.release(lease)
 

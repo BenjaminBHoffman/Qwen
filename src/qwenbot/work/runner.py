@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -54,8 +55,8 @@ class Runner:
         self._stop_current()
         self._wake.set()
 
-    def queue(self, title: str, brief: str) -> Project:
-        project = self.store.create_project(title, brief)
+    def queue(self, title: str, brief: str, *, coder: str = "", group: str = "") -> Project:
+        project = self.store.create_project(title, brief, coder=coder, group=group)
         self.store.log(project.id, -1, "owner", "brief", f"Asked for: {title}", brief)
         self._wake.set()
         return project
@@ -69,7 +70,7 @@ class Runner:
         self._wake.set()
 
     def cancel(self, project_id: str) -> None:
-        self.store.update(project_id, status="cancelled", phase="Cancelled")
+        self.store.update(project_id, status="cancelled", phase="Cancelled", finished=time.time())
         self._stop_current(project_id)
 
     def answer(self, project_id: str, text: str) -> str:

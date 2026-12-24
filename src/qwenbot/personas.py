@@ -29,6 +29,8 @@ from .util.fsutil import PRIVATE, write_atomic
 BUILTIN_VOICES = ("af_heart", "af_bella", "af_nicole", "af_sarah", "af_sky", "am_adam", "am_michael", "am_onyx",
                   "bf_emma", "bf_isabella", "bm_george", "bm_lewis")
 CLIP_TYPES = ("wav", "m4a", "mp3", "aiff", "flac")
+DESIGN_PASSAGE = ("The morning light settled over the quiet harbor, and one by one the little boats began to stir as "
+                  "the town woke up around them.")
 MAX_CLIP = 20 * 1024 * 1024
 _SLUG = re.compile(r"[^a-z0-9]+")
 
@@ -156,6 +158,16 @@ class Personas:
         persona.voice = Voice(persona.voice.builtin, name, transcript.strip()[:1000], rights.strip()[:500])
         write_atomic(self.folder / f"{persona.slug}.yaml", _dump(persona))
         return persona
+
+    def design_voice(self, slug: str, description: str, designer: Any) -> Persona:
+        """Give a persona a voice made from a description: designed once, then kept as its clip, so every sentence
+        afterwards is cloned from the same sample (decision 25)."""
+        description = " ".join(description.split())
+        if not 8 <= len(description) <= 400:
+            raise PersonaError("Describe the voice in a sentence or two (for example: a warm, low, unhurried voice).")
+        audio = designer.design(description, DESIGN_PASSAGE)
+        rights = f"A synthetic voice Qwen designed from the description: {description}. Not a real person's voice."
+        return self.add_clip(slug, audio, "wav", transcript=DESIGN_PASSAGE, rights=rights[:500])
 
     def import_old(self, old_root: Path) -> list[str]:
         folder = Path(old_root).expanduser() / "config" / "personas"

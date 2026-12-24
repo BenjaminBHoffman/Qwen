@@ -1,7 +1,7 @@
 #!/bin/bash
 # Qwen's installer. Double-click it in Finder (or run `bash Install.command` in Terminal).
 #
-# It installs everything Qwen needs, downloads its three model cores (about 80 GB), sets up NOCA's containment
+# It installs everything Qwen needs, downloads its two model cores (about 60 GB), sets up NOCA's containment
 # (a workbench VM and sandboxes), builds the Qwen app, and trains the wake phrase. It stops only for your
 # password and for macOS's own permission prompts. Run it again any time: finished steps are skipped, interrupted
 # downloads resume, and QWEN_REDO=1 redoes every step.
@@ -45,15 +45,15 @@ step "Checking this Mac"
 [ "$(uname -s)" = "Darwin" ] || fail "Qwen runs on macOS only."
 [ "$(uname -m)" = "arm64" ] || fail "Qwen needs a Mac with Apple silicon."
 MACOS="$(sw_vers -productVersion)"
-[ "${MACOS%%.*}" -ge 14 ] || fail "Qwen needs macOS 14 or later (this Mac has $MACOS)."
+[ "${MACOS%%.*}" -ge 15 ] || fail "Qwen needs macOS 15 or later (this Mac has $MACOS)."
 MEM_GB=$(( $(sysctl -n hw.memsize) / 1073741824 ))
 FREE_GB=$(df -g "$HOME" | awk 'NR==2 {print $4}')
 note "macOS $MACOS, ${MEM_GB} GB of memory, ${FREE_GB} GB free."
 if [ "$MEM_GB" -lt 60 ]; then
   note "With ${MEM_GB} GB the three cores will swap often; Qwen will work, but slowly."
 fi
-if ! is_done models && [ "$FREE_GB" -lt 110 ]; then
-  fail "Qwen needs about 110 GB free (the models are about 80 GB, the workbench VM and containers the rest)."
+if ! is_done models && [ "$FREE_GB" -lt 90 ]; then
+  fail "Qwen needs about 90 GB free (the models are about 60 GB, the workbench VM and containers the rest)."
 fi
 
 # Your password, once: Homebrew and Multipass need it. It's kept fresh until the installer ends.
@@ -103,6 +103,17 @@ if ! is_done tools; then
   step "Installing the tools Qwen uses"
   note "Python, llama.cpp (runs the models), ffmpeg, Colima and Docker (NOCA's sandboxes), Cosign, jq."
   retry 3 brew install python@3.12 llama.cpp ffmpeg colima docker cosign jq || fail "Homebrew couldn't install the tools."
+  note "speech-swift (speech recognition, voices, and voiceprints on the Neural Engine, leaving the GPU to the models)."
+  retry 3 brew install speech || note "speech-swift didn't install; speech will run on the GPU instead."
+  MACOS_MAJOR="${MACOS%%.*}"; MACOS_MINOR="$(printf "%s" "$MACOS" | awk -F. '{print $2+0}')"
+  CHIP="$(sysctl -n machdep.cpu.brand_string 2>/dev/null)"
+  if { [ "$MACOS_MAJOR" -gt 26 ] || { [ "$MACOS_MAJOR" -eq 26 ] && [ "$MACOS_MINOR" -ge 4 ]; }; } \
+     && ! printf "%s" "$CHIP" | grep -Eq 'M1|M2'; then
+    note "Splash (runs Qwen4 and Glimmer 2 to 3.5 times faster than llama.cpp on this Mac)."
+    retry 3 brew install incoai/tap/splash || note "Splash didn't install; llama.cpp will serve the models instead."
+  else
+    note "Splash needs an M3 or newer and macOS 26.4+ ($CHIP, macOS $MACOS); llama.cpp will serve the models."
+  fi
   note "Multipass (the workbench VM) and Tailscale (for your phone and PC)."
   retry 3 brew install --cask multipass || fail "Multipass didn't install."
   brew list --cask tailscale >/dev/null 2>&1 || [ -d /Applications/Tailscale.app ] || \
@@ -127,8 +138,8 @@ note "The \`qwenbot\` command is ready."
 
 # 5. The model cores -----------------------------------------------------------------------------------------------
 if ! is_done models; then
-  step "Downloading the three model cores (about 80 GB; this takes a while)"
-  note "Brain: Qwen4-35B-A3B. Orchestrator: Muse Glimmer 1.5. Coder: Nemotron-Labs Cascade-3."
+  step "Downloading the model cores (about 60 GB; this takes a while)"
+  note "Brain: Qwen4-35B-A3B. Orchestrator and coder: Muse Glimmer 1.5. Plus Smart Turn (11 MB)."
   note "If this is interrupted, run the installer again: downloads resume where they stopped."
   retry 3 "$QWEN" models download all || fail "A model didn't finish downloading."
   done_step models
@@ -190,6 +201,12 @@ if ! is_done noca-setup; then
   step "Setting up the workbench VM and NOCA's sandboxes (10 to 30 minutes the first time)"
   "$QWEN" noca setup --tag "$NOCA_TAG" || fail "NOCA's setup didn't finish; the lines above say which step."
   done_step noca-setup
+fi
+
+# 10b. First start of each engine ----------------------------------------------------------------------------------
+if ! is_done prepare; then
+  step "Starting each model and voice once (Splash and speech-swift download their small extras now)"
+  "$QWEN" prepare && done_step prepare || note "Some engines didn't start; \`qwenbot doctor\` says which."
 fi
 
 # 11. The app -------------------------------------------------------------------------------------------------------

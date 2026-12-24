@@ -155,7 +155,7 @@ struct RoleRow: View {
                     .frame(width: 8, height: 8)
                 Text(role.title).font(.caption)
                 Spacer()
-                Text(role.state).font(.caption).foregroundStyle(.secondary)
+                Text(role.engine.map { "\(role.state), \($0)" } ?? role.state).font(.caption).foregroundStyle(.secondary)
             }
             if !role.problem.isEmpty {
                 Text(role.problem).font(.caption2).foregroundStyle(.orange)

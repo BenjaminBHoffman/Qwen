@@ -56,6 +56,7 @@ from .wsproto import BINARY, TEXT, WebSocket, WebSocketError
 log = logging.getLogger(__name__)
 
 RATE = 16_000
+TURN_AUDIO_MOST = RATE * 2 * 30
 FRAME_MS = 20
 FRAME_BYTES = RATE * FRAME_MS // 1000 * 2
 CONTINUING = frozenset(("and", "but", "so", "or", "because", "um", "uh", "er", "like", "the", "a", "an", "to", "with",
@@ -135,7 +136,13 @@ class TurnDetector:
 
     def __init__(self, *, floor: float = 0.006, factor: float = 3.0, onset_ms: int = 60, barge_ms: int = 120,
                  barge_factor: float = 2.0, quiet_min: int = 550, quiet_max: int = 1000, per_ms: float = 0.1,
-                 most_ms: int = 30_000, calibrate_ms: int = 300, most_noise: float = 0.033) -> None:
+                 most_ms: int = 30_000, calibrate_ms: int = 300, most_noise: float = 0.033, smart: bool = False,
+                 early_ms: int = 260, vetoed_ms: int = 2000, min_speech_ms: int = 400) -> None:
+        # Smart Turn (voice/turn.py): with ``smart``, a pause of ``early_ms`` after at least ``min_speech_ms`` of
+        # speech returns "pause" once, so the session can ask whether the turn is finished; ``veto`` (not
+        # finished) then waits up to ``vetoed_ms`` of silence instead of the usual ``quiet_needed``.
+        self.smart, self.early_ms, self.vetoed_ms, self.min_speech_ms = smart, early_ms, vetoed_ms, min_speech_ms
+        self._asked = self._vetoed = False
         self.floor, self.factor, self.onset_ms, self.barge_ms = floor, factor, onset_ms, barge_ms
         self.barge_factor, self.quiet_min, self.quiet_max, self.per_ms = barge_factor, quiet_min, quiet_max, per_ms
         self.most_ms, self.most_noise = most_ms, most_noise
@@ -174,12 +181,26 @@ class TurnDetector:
         self._turn_ms += FRAME_MS
         if loud:
             self._last_loud, self._quiet_run = self._turn_ms, 0
+            self._asked = self._vetoed = False
         else:
             self._quiet_run += FRAME_MS
-        if self._quiet_run >= self.quiet_needed(words) or self._turn_ms >= self.most_ms:
-            self.in_turn, self._loud_run = False, 0
+        needed = self.vetoed_ms if self._vetoed else self.quiet_needed(words)
+        if self._quiet_run >= needed or self._turn_ms >= self.most_ms:
+            self.finish()
             return "end"
+        if (self.smart and not self._asked and self._quiet_run >= self.early_ms
+                and self._last_loud >= self.min_speech_ms):
+            self._asked = True
+            return "pause"
         return ""
+
+    def veto(self) -> None:
+        """Smart Turn says the speaker isn't finished: wait longer before ending this turn."""
+        self._vetoed = True
+
+    def finish(self) -> None:
+        self.in_turn, self._loud_run = False, 0
+        self._asked = self._vetoed = False
 
     def quiet_needed(self, words: str = "") -> float:
         """The quiet that ends this turn: more after a longer one, and the most when the words end mid-thought."""
@@ -216,7 +237,8 @@ class AudioSession:
     def __init__(self, server: Any, socket: WebSocket, *, clock: Callable[[], float] = time.monotonic,
                  detector: TurnDetector | None = None) -> None:
         self.server, self.socket, self.clock = server, socket, clock
-        self.detector = detector or TurnDetector()
+        self.detector = detector or TurnDetector(smart=bool(getattr(server, "smart_turn_ready", False)))
+        self._turn_pcm = bytearray()
         self.resampler: Resampler | None = None
         self._buffer = bytearray()
         self._preroll: deque[bytes] = deque(maxlen=self.preroll_frames)
@@ -334,14 +356,34 @@ class AudioSession:
                     self._begin_hearing()
                 return
             self._hearing.add(frame)
+            if len(self._turn_pcm) < TURN_AUDIO_MOST:
+                self._turn_pcm += frame
             self._heard_ms += FRAME_MS
             if self._heard_ms % self.partial_every_ms == 0:
                 partial = self._hearing.partial()
                 if partial and partial != self._partial:
                     self._partial = partial
                     self._send({"type": "heard", "text": partial, "final": False})
-            if event == "end":
+            if event == "pause":
+                finished = self._turn_finished()
+                if finished:
+                    self.detector.finish()
+                    self._end_hearing()
+                elif finished is False:
+                    self.detector.veto()
+            elif event == "end":
                 self._end_hearing()
+
+    def _turn_finished(self) -> bool | None:
+        """Smart Turn's view of the turn so far: True (answer now), False (wait longer), None (can't tell)."""
+        judge = getattr(self.server, "turn_finished", None)
+        if judge is None:
+            return None
+        try:
+            return judge(bytes(self._turn_pcm))
+        except Exception:
+            log.exception("Smart Turn failed; this turn ends on silence")
+            return None
 
     def _begin_hearing(self) -> None:
         try:
@@ -351,8 +393,10 @@ class AudioSession:
             self.detector.in_turn = False
             return
         self._heard_ms, self._partial = 0, ""
+        self._turn_pcm = bytearray()
         for kept in self._preroll:
             self._hearing.add(kept)
+            self._turn_pcm += kept
         self._preroll.clear()
         self._set_state("hearing")
 
@@ -365,24 +409,30 @@ class AudioSession:
             log.exception("Recognizing a turn failed")
             text = ""
         self._send({"type": "heard", "text": text, "final": True})
+        audio, self._turn_pcm = bytes(self._turn_pcm), bytearray()
         if text:
-            self._start_turn(text, recognized_ms=(self.clock() - began) * 1000)
+            self._start_turn(text, recognized_ms=(self.clock() - began) * 1000, audio=audio)
         else:
             self._set_state("listening")
 
     # The turn ----------------------------------------------------------------------------------------------------
-    def _start_turn(self, text: str, *, recognized_ms: float | None = None, typed: bool = False) -> None:
+    def _start_turn(self, text: str, *, recognized_ms: float | None = None, typed: bool = False,
+                    audio: bytes = b"") -> None:
         self._cancel_turn()
         cancel = threading.Event()
-        worker = threading.Thread(target=self._answer, args=(text, cancel, recognized_ms, typed), name="audio-turn",
-                                  daemon=True)
+        worker = threading.Thread(target=self._answer, args=(text, cancel, recognized_ms, typed, audio),
+                                  name="audio-turn", daemon=True)
         self._turn = (worker, cancel)
         self._set_state("thinking")
         worker.start()
 
-    def _answer(self, text: str, cancel: threading.Event, recognized_ms: float | None, typed: bool) -> None:
-        events = self.server.converse_stream(text, spoken=not typed, device=None, recognized_ms=recognized_ms,
-                                             cancel=cancel)
+    def _answer(self, text: str, cancel: threading.Event, recognized_ms: float | None, typed: bool,
+                audio: bytes = b"") -> None:
+        options: dict[str, Any] = {"spoken": not typed, "device": None, "recognized_ms": recognized_ms,
+                                   "cancel": cancel}
+        if audio:
+            options["audio"] = audio
+        events = self.server.converse_stream(text, **options)
         try:
             for event in events:
                 if cancel.is_set():

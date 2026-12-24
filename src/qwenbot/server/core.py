@@ -10,6 +10,7 @@ It also answers the audio stream's hooks (voice/stream.py, from the old project)
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import logging
 import threading
@@ -32,11 +33,15 @@ from ..models.client import ModelClient
 from ..models.gateway import Gateway
 from ..models.memory import Observed
 from ..models.scheduler import Scheduler, run_housekeeping
-from ..models.server import LlamaServer
+from ..models.server import EngineServer
 from ..noca.cli import Noca
 from ..noca.targets import Targets
 from ..personas import PersonaError, Personas
 from ..plugins.registry import Plugins
+from ..voice.neural import NeuralKokoro, NeuralTranscriber, SpeakerEmbedder, SpeechServer
+from ..voice.tts import VoiceDesigner
+from ..voice.turn import SmartTurn
+from ..voice.voiceid import VoiceID
 from ..work.events import EventFeed
 from ..work.gate import Gate
 from ..work.runner import Runner
@@ -72,7 +77,8 @@ class Core:
         self.stop_event = threading.Event()
         specs = catalog.specs(self.settings, self.home)
         self.specs = specs
-        self.servers = servers or {role: LlamaServer(spec, self.home.logs, self.home.data / f"{role}.pid")
+        self.servers = servers or {role: EngineServer(spec, self.home.logs, self.home.data,
+                                                      preference=self.settings.models.engine)
                                    for role, spec in specs.items()}
         self.scheduler = Scheduler(specs, self.servers, budget_gb=self.settings.models.budget_gb,
                                    observed=Observed(self.home.observed))
@@ -103,8 +109,15 @@ class Core:
                            personas=self.personas, settings=lambda: self.settings, persona_changed=self.use_persona,
                            devices=self.devices_text, plugins=self.plugins, memory_file=self.home.memory_file,
                            brain_ready=lambda: self.scheduler.status()["roles"]["brain"]["state"] == "loaded")
+        self.speech_server = SpeechServer(self.settings.voice.speech_server_port, self.home.log("speech-server"))
         self.transcriber = self._transcriber() if transcriber == "auto" else transcriber
         self.speaker = self._speaker() if speaker == "auto" else speaker
+        self.smart_turn = SmartTurn(self._smart_turn_file(), threshold=0.5) if self.settings.voice.smart_turn \
+            else None
+        self.voiceid = VoiceID(self.home.data / "voiceprint.json", SpeakerEmbedder(self.speech_server),
+                               threshold=self.settings.voice.voice_id_threshold)
+        self.designer = VoiceDesigner(self.settings.voice.design_model)
+        self.brain.voice_check = self.voice_check
         self.streams = 0
         self._speaking_until = 0.0
         self.lifecycle.on_change(self._presence_changed)
@@ -126,6 +139,7 @@ class Core:
         self.gateway.stop()
         self.plugins.close()
         self.scheduler.unload_all()
+        self.speech_server.stop()
 
     def reload_settings(self) -> None:
         self.settings = settings_module.load(self.home)
@@ -133,12 +147,35 @@ class Core:
 
     # The audio stream's hooks -----------------------------------------------------------------------------------
     def converse_stream(self, text: str, *, spoken: bool = True, device: str | None = None,
-                        recognized_ms: float | None = None, cancel: threading.Event | None = None
-                        ) -> Iterator[dict[str, Any]]:
+                        recognized_ms: float | None = None, cancel: threading.Event | None = None,
+                        audio: bytes = b"") -> Iterator[dict[str, Any]]:
         self.lifecycle.touch()
         yield from self.brain.converse_stream(text, spoken=spoken, device=device, recognized_ms=recognized_ms,
-                                              cancel=cancel)
+                                              cancel=cancel, audio=audio)
         self.lifecycle.touch()
+
+    # Smart Turn and voice ID ------------------------------------------------------------------------------------
+    @property
+    def smart_turn_ready(self) -> bool:
+        return self.smart_turn is not None and self.smart_turn.available
+
+    def turn_finished(self, pcm16: bytes) -> bool | None:
+        return self.smart_turn.finished(pcm16) if self.smart_turn is not None else None
+
+    def voice_check(self, audio: bytes) -> tuple[bool, str]:
+        """Whether a spoken approval may count: always when voice ID isn't set up, else only in your voice."""
+        if not self.voiceid.enrolled:
+            return True, ""
+        ok, score, reason = self.voiceid.check(audio)
+        log.info("Voice ID: %s (similarity %.2f)", "match" if ok else "no match", score)
+        return ok, reason
+
+    @staticmethod
+    def _smart_turn_file() -> Path | None:
+        from ..voice import turn
+
+        folder = catalog.snapshot(turn.REPO, catalog.hub_cache())
+        return folder / turn.FILE if folder is not None else None
 
     def voice(self, sentence: str) -> bytes | None:
         if self.speaker is None:
@@ -223,7 +260,16 @@ class Core:
     def core_plugins(self) -> list[dict[str, Any]]:
         roles = self.scheduler.status()["roles"]
         listed = [{"name": info["title"], "enabled": True, "problem": info["problem"],
-                   "detail": f"{info['state']}, about {info['size_gb']:g} GB"} for info in roles.values()]
+                   "detail": f"{info['state']} on {info['engine'] or self.settings.models.engine}, about "
+                             f"{info['size_gb']:g} GB"} for info in roles.values()]
+        engine = getattr(self.transcriber, "engine", "gpu") if self.transcriber is not None else "off"
+        listed.append({"name": "Speech", "enabled": self.transcriber is not None, "problem": self.speech_server.problem,
+                       "detail": "Neural Engine (speech-swift)" if engine == "neural-engine" else "GPU (in-process)"})
+        listed.append({"name": "Smart Turn", "enabled": self.smart_turn_ready, "problem": "",
+                       "detail": "decides when you've finished speaking"})
+        listed.append({"name": "Voice ID", "enabled": self.voiceid.enrolled, "problem": "",
+                       "detail": "spoken approvals only in your voice" if self.voiceid.enrolled else
+                       "not set up (Devices tab)"})
         listed.append({"name": "Workbench (NOCA)", "enabled": bool(self.settings.noca.workbench_vm), "problem": "",
                        "detail": "isolated VM where projects are built"})
         listed.append({"name": "Web search (SearXNG)", "enabled": True, "problem": "",
@@ -255,11 +301,28 @@ class Core:
         from ..voice import speech
 
         voice = self.settings.voice
-        return speech.choose(voice.stt, parakeet_model=voice.parakeet_model, whisper_model=voice.whisper_model)
+
+        def gpu() -> Any:
+            return speech.choose(voice.stt, parakeet_model=voice.parakeet_model, whisper_model=voice.whisper_model)
+
+        if voice.engine == "neural-engine" and self.speech_server.installed:
+            return NeuralTranscriber(self.speech_server, fallback=gpu)
+        return gpu()
 
     def _speaker(self) -> Any:
         from ..voice import tts
 
         voice = self.settings.voice
+        if voice.engine == "neural-engine" and self.speech_server.installed:
+            def gpu_kokoro() -> Any:
+                if importlib.util.find_spec("mlx_audio") is None:
+                    return None
+                return tts.KokoroSpeaker(voice.kokoro_model, voice="af_heart", speed=voice.speech_rate)
+
+            cloner = None
+            if voice.cloning_model.strip() and importlib.util.find_spec("mlx_audio") is not None:
+                cloner = tts.CloningSpeaker(voice.cloning_model)
+            return tts.PersonaSpeaker(NeuralKokoro(self.speech_server, speed=voice.speech_rate, fallback=gpu_kokoro),
+                                      cloner)
         return tts.choose(voice.tts, model_name=voice.kokoro_model, voice="af_heart", speed=voice.speech_rate,
                           cloning_model=voice.cloning_model)

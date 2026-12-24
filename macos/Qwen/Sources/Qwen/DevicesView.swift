@@ -39,6 +39,8 @@ struct DevicesView: View {
                     }
                 }
                 Divider()
+                VoiceIDCard(model: model)
+                Divider()
                 Text("Qwen works on").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
                 ForEach(devices.targets) { target in
                     TargetRow(model: model, target: target)
@@ -48,6 +50,46 @@ struct DevicesView: View {
             }
         }
         .onAppear { model.refresh(.devices) }
+    }
+}
+
+/// Voice ID: once enrolled, a spoken "yes" approves something only if it sounds like you. The app's buttons and
+/// paired devices still work; a recording of you could pass, so it's an extra check, not the only one.
+struct VoiceIDCard: View {
+    @ObservedObject var model: AppModel
+    @StateObject private var recorder = ClipRecorder()
+
+    static let passage = "Every morning I check what Qwen built overnight, read the plan, and decide what comes next. "
+        + "If something touches my Mac, it asks me first, and I answer in my own voice."
+
+    var body: some View {
+        Card(tint: .green) {
+            HStack {
+                Image(systemName: "waveform.badge.checkmark")
+                Text("Your voice").font(.headline)
+                Spacer()
+                Text(model.voiceID?.enrolled == true ? "Voice ID on" : "Voice ID off").font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Text("With voice ID on, approving by voice works only in your voice. Buttons in the app still work.")
+                .font(.caption).foregroundStyle(.secondary)
+            if recorder.recording {
+                Text("Read aloud (\(recorder.secondsLeft)s): \(Self.passage)").font(.callout)
+            }
+            HStack {
+                Button(model.voiceID?.enrolled == true ? "Record again" : "Record 12 seconds") {
+                    recorder.record(seconds: 12) { url in model.enrollVoice(file: url) }
+                }
+                .disabled(recorder.recording)
+                if model.voiceID?.enrolled == true {
+                    Button("Turn off", role: .destructive) { model.deleteVoiceprint() }
+                }
+            }
+            .controlSize(.small)
+            if !recorder.problem.isEmpty {
+                Text(recorder.problem).font(.caption2).foregroundStyle(.orange)
+            }
+        }
     }
 }
 

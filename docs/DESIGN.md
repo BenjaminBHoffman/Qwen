@@ -24,7 +24,8 @@ containment, and the app is new. Ported modules keep their original comments, in
    request: `reasoning_effort` for Qwen4 (off for conversation) and Glimmer (high), `enable_thinking` for Cascade-3.
    Files are downloaded by `hf download` into `~/qwen-home/models/<role>` and found by quant name, first shard first.
 
-4. **Memory: a budget and three rules** (models/scheduler.py). Estimates (24, 18.5, and 26.5 GB) against a 46 GB
+4. **Memory: a budget and three rules** (models/scheduler.py). Since decision 19, only the brain and Glimmer
+   load, and they fit together, so these rules bite only if a separate coder is set. Estimates (24, 18.5, and 26.5 GB) against a 46 GB
    budget on a 64 GB Mac, raised by what's measured, never lowered. While you're talking, the brain is loaded and
    nothing evicts it; background work uses what's left (the orchestrator fits, the coder doesn't, so coding waits).
    When Qwen dozes, the brain unloads after 30 idle seconds and the orchestrator and coder fit together. When you
@@ -114,3 +115,49 @@ containment, and the app is new. Ported modules keep their original comments, in
     instead of deleting it. It brings over the old personas (with recordings that have a rights statement), the
     trained `qwen_wake_up` model, and your own wake-phrase recordings. The old project's own folder and
     `~/assistant-home` are left as they are.
+
+19. **Glimmer writes the code; Cascade-3 is optional** (research, December 24). Among open models under 40B,
+    Glimmer 1.5 leads agentic coding (Terminal-Bench 4.1 34.9 against Qwen4's 21.2; DeepSWE 74.1 against 63.0;
+    Cascade-3's own card: 55.4), writes about a third of Qwen4's tokens per task, resists prompt injection better
+    (attack success 1.3% against 6.5%), and declines more often instead of guessing. With the brain (24 GB) and
+    Glimmer (21 GB) both resident inside the 46 GB budget, nothing swaps and coding continues while you talk.
+    "coder" requests go to Glimmer unless ``models.coder`` names a separate model (catalog.role_of).
+
+20. **Splash first, llama.cpp as fallback** (models/server.py's EngineServer). Splash (Inco AI, Apache 2.0) runs
+    Qwen4 and Glimmer with DFlash2 speculative decoding and per-model Metal kernels: on a Mac Studio M4 Max, Glimmer
+    1.5 ran at 55-102 tok/s against 28.6 on llama.cpp, Qwen4 at 204-324. It needs an M3 or newer and macOS 26.4+,
+    runs only the model families it packages (both of ours), and takes the whole GPU working set unless capped, so
+    each core gets ``--max-memory`` from its estimate and ``--idle-release off`` (the scheduler decides residency).
+    If Splash isn't installed or a core won't start on it, llama.cpp serves that core for the rest of the run, and
+    the doctor and the Plugins tab say which engine each core is on. Both engines read the same download in the
+    Hugging Face cache. Requests are shaped per engine (gateway.prepare): Splash takes ``reasoning_effort`` ("none"
+    switches reasoning off) and the Hub model name; llama.cpp takes ``chat_template_kwargs`` and the role.
+
+21. **Comparing coders on your own work** (work/compare.py; ``qwenbot coders compare``). One brief, built once per
+    coder (Glimmer, Qwen4, or a separate coder), each in its own workbench folder, with Glimmer designing and
+    reviewing every run; the report lists status, milestones, attempts, tokens, and minutes. Every project now
+    records its coder, tokens, and start and finish times.
+
+22. **Smart Turn decides when you've finished** (voice/turn.py, voice/stream.py). Smart Turn v3.2 (Pipecat, BSD-2;
+    the audio-in ONNX export, 11 MB, about 20-40 ms on the CPU, 93% accurate) is asked once a pause reaches 260 ms
+    after at least 400 ms of speech: finished means the reply starts now, instead of after 550-1000 ms of silence;
+    not finished means up to two seconds more before the turn ends anyway. Without the model it falls back to the
+    silence rule.
+
+23. **Speech on the Neural Engine** (voice/neural.py). speech-swift's ``speech-server`` (Apache 2.0, ``brew install
+    speech``) runs as the core's child on 127.0.0.1:47640: recognition through ``/v1/audio/transcriptions`` with the
+    ``parakeet`` alias (Parakeet TDT on the Neural Engine), falling back to ``/transcribe`` if the alias is unknown;
+    Kokoro through ``/speak`` (Core ML on the Neural Engine); voiceprints through ``/embed-speaker``. This leaves the
+    GPU to the two language models. Every engine falls back to the in-process GPU engines when the server is missing
+    or fails. Cloned persona voices stay on the GPU (Qwen3-TTS through mlx-audio), since the server's cloning isn't
+    documented.
+
+24. **Voice ID for spoken approvals** (voice/voiceid.py). Enrolment: one 12-second recording, cut into 3-second
+    windows, averaged into a voiceprint (chmod 600). A spoken "yes" approves only if the turn's voiceprint is within
+    ``voice.voice_id_threshold`` (cosine, 0.55 by default) of yours; otherwise the brain is told to send you to the
+    app. Typed requests, the app's buttons, and paired devices aren't affected. A voiceprint measures how alike
+    voices sound, not who is speaking, and a recording can pass: it's an extra check, never the only one.
+
+25. **Designed voices** (voice/tts.py's VoiceDesigner, personas.design_voice). "Describe a voice" runs Qwen3-TTS
+    VoiceDesign (1.7B, 8-bit, loaded only while designing) on a fixed passage and keeps the result as the persona's
+    clip, marked as a synthetic voice, so the cloning voice keeps it consistent sentence to sentence.

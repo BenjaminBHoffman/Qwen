@@ -62,8 +62,8 @@ def run_setup(home: Home, noca: Noca, targets: Targets, *, tag: str, gateway_url
     if not step("Start NOCA's gateway", lambda: (noca.gateway_start(), "The gateway is running.")[1]):
         return steps
     step("Route NOCA's models to Qwen's gateway", lambda: (noca.router_ready(
-        "qwen", gateway_url, {"noca/planning": "orchestrator", "noca/general": "brain"}),
-        f"noca/planning goes to the orchestrator and noca/general to the brain, through {gateway_url}.")[1])
+        "qwen", gateway_url, {"noca/planning": "orchestrator", "noca/general": "orchestrator"}),
+        f"NOCA's planning and screen work both go to Glimmer (the orchestrator), through {gateway_url}.")[1])
 
     def workbench() -> str:
         nonlocal settings

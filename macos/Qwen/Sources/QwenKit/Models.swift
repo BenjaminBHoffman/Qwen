@@ -69,6 +69,18 @@ public struct RoleStatus: Decodable, Equatable {
     public var sizeGb: Double
     public var title: String
     public var problem: String
+    public var engine: String?
+}
+
+public struct VoiceIDStatus: Decodable, Equatable {
+    public var enrolled: Bool
+    public var windows: Int
+    public var consistency: Double
+    public var threshold: Double
+}
+
+public struct CompareStarted: Decodable, Equatable {
+    public var group: String
 }
 
 public struct VoiceInfo: Decodable, Equatable {

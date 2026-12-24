@@ -184,9 +184,10 @@ class Scheduler:
             for role in self.specs:
                 state = ("loading" if self._loading == role else "unloading" if role in self._unloading
                          else "loaded" if role in self._loaded else "unloaded")
+                server = self.servers[role]
                 roles[role] = {"state": state, "in_use": len(self._leases[role]), "size_gb": round(self.size(role), 1),
-                               "title": self.specs[role].title,
-                               "problem": self.problems.get(role, "") or getattr(self.servers[role], "problem", "")}
+                               "title": self.specs[role].title, "engine": str(getattr(server, "engine", "") or ""),
+                               "problem": self.problems.get(role, "") or getattr(server, "problem", "")}
             return {"presence": self.presence, "budget_gb": self.budget_gb, "used_gb": round(self.used_gb(), 1),
                     "roles": roles}
 

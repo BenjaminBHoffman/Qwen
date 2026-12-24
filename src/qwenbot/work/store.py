@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS steps (
   actor TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, detail TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS steps_project ON steps (project_id, id);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, detail TEXT NOT NULL,
   fingerprint TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL, decided REAL NOT NULL DEFAULT 0,
@@ -85,6 +86,11 @@ class Project:
     priority: int = 0
     created: float = 0.0
     updated: float = 0.0
+    coder: str = ""
+    tokens: int = 0
+    compare_group: str = ""
+    started: float = 0.0
+    finished: float = 0.0
     milestones: list[Milestone] = field(default_factory=list)
 
     @property
@@ -129,6 +135,16 @@ class Store:
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Columns added after the first release, added to an older database in place."""
+        have = {row[1] for row in self._db.execute("PRAGMA table_info(projects)")}
+        for column, kind in (("coder", "TEXT NOT NULL DEFAULT ''"), ("tokens", "INTEGER NOT NULL DEFAULT 0"),
+                             ("compare_group", "TEXT NOT NULL DEFAULT ''"), ("started", "REAL NOT NULL DEFAULT 0"),
+                             ("finished", "REAL NOT NULL DEFAULT 0")):
+            if column not in have:
+                self._db.execute(f"ALTER TABLE projects ADD COLUMN {column} {kind}")
 
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
@@ -142,7 +158,7 @@ class Store:
                 raise
 
     # Projects -------------------------------------------------------------------------------------------------------
-    def create_project(self, title: str, brief: str) -> Project:
+    def create_project(self, title: str, brief: str, *, coder: str = "", group: str = "") -> Project:
         now = self._clock()
         project_id = secrets.token_hex(4)
         slug = _slug(title) or f"project-{project_id}"
@@ -151,9 +167,9 @@ class Store:
             base, n = slug, 2
             while slug in taken:
                 slug, n = f"{base}-{n}", n + 1
-            db.execute("INSERT INTO projects (id, title, brief, slug, status, created, updated) "
-                       "VALUES (?, ?, ?, ?, 'queued', ?, ?)", (project_id, title.strip()[:120], brief.strip(), slug,
-                                                               now, now))
+            db.execute("INSERT INTO projects (id, title, brief, slug, status, created, updated, coder, compare_group) "
+                       "VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?)",
+                       (project_id, title.strip()[:120], brief.strip(), slug, now, now, coder, group))
         project = self.project(project_id)
         assert project is not None
         return project
@@ -193,7 +209,7 @@ class Store:
 
     def update(self, project_id: str, **fields: Any) -> None:
         allowed = {"title", "status", "phase", "design", "current", "question", "answer", "error", "delivered_to",
-                   "paused", "priority"}
+                   "paused", "priority", "started", "finished"}
         unknown = set(fields) - allowed
         if unknown:
             raise KeyError(f"Not project fields: {sorted(unknown)}")
@@ -203,6 +219,17 @@ class Store:
         with self._tx() as db:
             db.execute(f"UPDATE projects SET {columns}, updated = ? WHERE id = ?",
                        (*[int(v) if isinstance(v, bool) else v for v in fields.values()], self._clock(), project_id))
+
+    def add_tokens(self, project_id: str, count: int) -> None:
+        if count > 0:
+            with self._tx() as db:
+                db.execute("UPDATE projects SET tokens = tokens + ? WHERE id = ?", (int(count), project_id))
+
+    def group(self, group: str) -> list[Project]:
+        with self._lock:
+            rows = self._db.execute("SELECT id FROM projects WHERE compare_group = ? ORDER BY created",
+                                    (group,)).fetchall()
+        return [project for row in rows if (project := self.project(row[0])) is not None]
 
     def next_runnable(self) -> Project | None:
         """The project to work on next: active, not paused, not waiting on the owner; highest priority, oldest."""
@@ -304,7 +331,8 @@ def _slug(text: str) -> str:
 def _project(row: sqlite3.Row) -> Project:
     return Project(row["id"], row["title"], row["brief"], row["slug"], row["status"], row["phase"], row["design"],
                    row["current"], row["question"], row["answer"], row["error"], row["delivered_to"],
-                   bool(row["paused"]), row["priority"], row["created"], row["updated"])
+                   bool(row["paused"]), row["priority"], row["created"], row["updated"], row["coder"],
+                   row["tokens"], row["compare_group"], row["started"], row["finished"])
 
 
 def _approval(row: sqlite3.Row) -> Approval:

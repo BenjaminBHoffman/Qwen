@@ -55,14 +55,30 @@ def checks(home: Home, *, runner: Callable[..., Any] = run) -> list[Check]:
 
     # Models --------------------------------------------------------------------------------------------------------
     binary = which("llama-server")
-    add("llama.cpp", binary is not None, binary or "llama-server not found",
+    add("llama.cpp (fallback engine)", binary is not None, binary or "llama-server not found",
         "Run the installer (brew install llama.cpp).")
+    splash = which("splash")
+    macos = runner(["sw_vers", "-productVersion"], timeout=5).out.strip()
+    major_minor = tuple(int(part) for part in (macos.split(".") + ["0"])[:2] if part.isdigit()) if macos else (0, 0)
+    chip = runner(["sysctl", "-n", "machdep.cpu.brand_string"], timeout=5).out.strip()
+    eligible = major_minor >= (26, 4) and not any(old in chip for old in ("M1", "M2"))
+    if settings.models.engine == "llama.cpp":
+        add("Splash (fast engine)", True, "off in qwen.yaml (models.engine: llama.cpp)", optional=True)
+    else:
+        add("Splash (fast engine)", splash is not None and eligible,
+            splash if splash and eligible else f"needs an M3 or newer and macOS 26.4+ (this Mac: {chip or '?'}, "
+                                               f"macOS {macos or '?'})" if not eligible else "not installed",
+            "Run the installer (brew install incoai/tap/splash); llama.cpp serves the models meanwhile.",
+            optional=True)
     for role, spec in catalog.specs(settings, home).items():
         weights = spec.weights()
-        add(spec.title, weights is not None, str(weights) if weights else f"no *{spec.quant}* file in {spec.folder}",
+        add(spec.title, weights is not None, str(weights) if weights else f"no *{spec.quant}* file for {spec.source}",
             f"Run `qwenbot models download {role}`.")
-    add("Brain's vision projector", catalog.specs(settings, home)["brain"].projector() is not None,
-        "needed for NOCA's screenshot tasks", "Run `qwenbot models download brain`.", optional=True)
+    orchestrator = catalog.specs(settings, home)["orchestrator"]
+    add("Glimmer's vision projector", orchestrator.projector() is not None, "for NOCA's screen tasks",
+        "Run `qwenbot models download orchestrator`.", optional=True)
+    add("Who writes the code", True, "Glimmer (the orchestrator's model)" if not settings.models.separate_coder
+        else f"a separate coder: {settings.models.coder.source}")
 
     # Voice ---------------------------------------------------------------------------------------------------------
     for module, purpose in (("parakeet_mlx", "speech recognition"), ("mlx_audio", "speech and voice cloning"),
@@ -70,6 +86,17 @@ def checks(home: Home, *, runner: Callable[..., Any] = run) -> list[Check]:
         add(f"{purpose[0].upper()}{purpose[1:]}", importlib.util.find_spec(module) is not None, module,
             "Run the installer again (it installs Qwen's Python packages).")
     add("ffmpeg", which("ffmpeg") is not None, "converts recorded audio", "Run the installer (brew install ffmpeg).")
+    if settings.voice.engine == "neural-engine":
+        add("Speech on the Neural Engine", which("speech-server") is not None, "speech-swift's speech-server",
+            "Run the installer (brew install speech); speech runs on the GPU meanwhile.", optional=True)
+    from .voice import turn as turn_module
+
+    folder = catalog.snapshot(turn_module.REPO, catalog.hub_cache())
+    add("Smart Turn", bool(folder and (folder / turn_module.FILE).is_file()), "hears when you've finished speaking",
+        "Run `qwenbot models download` (it fetches Smart Turn too).", optional=True)
+    voiceprint = home.data / "voiceprint.json"
+    add("Voice ID", voiceprint.exists(), "on: spoken approvals need your voice" if voiceprint.exists() else
+        "off", "Record your voice in the Devices tab to require it for spoken approvals.", optional=True)
     add("Wake phrase model", model_target(settings.wake_phrase, home) is not None,
         f"\"{settings.wake_phrase}\"", "Run `qwenbot wakeword train` (a few minutes).")
     try:

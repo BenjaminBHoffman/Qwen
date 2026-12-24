@@ -17,6 +17,7 @@ struct PersonasView: View {
     @State private var transcript = ""
     @State private var rights = ""
     @State private var creating = false
+    @State private var describing = ""
     @StateObject private var recorder = ClipRecorder()
 
     static let passage = "The morning light settled over the quiet harbor, and one by one the little boats began to "
@@ -93,7 +94,7 @@ struct PersonasView: View {
                     Button("Upload a clip...") { chooseClip() }
                     Button(recorder.recording ? "Recording... \(recorder.secondsLeft)" : "Record 10 seconds") {
                         transcript = Self.passage
-                        recorder.record { url in
+                        recorder.record(seconds: 10) { url in
                             model.uploadClip(selected, file: url, transcript: Self.passage, rights: rights)
                         }
                     }
@@ -106,6 +107,17 @@ struct PersonasView: View {
                 if rights.count < 8 {
                     Text("Fill in who is speaking first.").font(.caption2).foregroundStyle(.secondary)
                 }
+                Divider()
+                Text("Or describe a voice").font(.caption.weight(.semibold))
+                TextField("For example: a warm, low, unhurried voice with a slight smile", text: $describing)
+                    .textFieldStyle(.roundedBorder)
+                Button("Design this voice") {
+                    model.designVoice(selected, description: describing)
+                }
+                .controlSize(.small)
+                .disabled(describing.count < 8 || model.busy)
+                Text("Qwen makes a sample in that voice once (about half a minute) and keeps it as this persona's voice.")
+                    .font(.caption2).foregroundStyle(.secondary)
                 if !recorder.problem.isEmpty {
                     Text(recorder.problem).font(.caption2).foregroundStyle(.orange)
                 }
@@ -152,20 +164,20 @@ final class ClipRecorder: ObservableObject {
     private var recorder: AVAudioRecorder?
     private var timer: Timer?
 
-    func record(done: @escaping (URL) -> Void) {
+    func record(seconds: Int = 10, done: @escaping (URL) -> Void) {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("qwen-clip-\(UUID().uuidString).wav")
         let settings: [String: Any] = [AVFormatIDKey: Int(kAudioFormatLinearPCM), AVSampleRateKey: 24_000,
                                        AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16,
                                        AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false]
         do {
             let made = try AVAudioRecorder(url: url, settings: settings)
-            guard made.record(forDuration: 10) else {
+            guard made.record(forDuration: TimeInterval(seconds)) else {
                 problem = "The microphone didn't start; check System Settings > Privacy & Security > Microphone."
                 return
             }
             recorder = made
             recording = true
-            secondsLeft = 10
+            secondsLeft = seconds
             problem = ""
             timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 Task { @MainActor in

@@ -5,8 +5,13 @@ background, in an isolated workbench, and tells you how it went. Every model run
 
 - **Brain core**: Qwen4-35B-A3B. The conversation: it listens, answers in about a second, and starts projects.
 - **Orchestration core**: Muse Glimmer 1.5. Designs each project, plans it in tested milestones, reviews every
-  change, and decides what happens next.
-- **Coding core**: Nemotron-Labs Cascade-3 30B-A3B, directed by the orchestrator. Writes and tests the code.
+  change, writes the code, and works NOCA's screens. (A separate coder can be set again; `qwenbot coders compare`
+  measures which codes best on your own work.)
+- **Fast engine**: Splash runs both models with speculative decoding, 2 to 3.5 times faster than llama.cpp on an
+  M4 Max; llama.cpp takes over automatically where Splash can't run.
+- **Speech on the Neural Engine**: speech-swift recognizes you and speaks with Kokoro on the Neural Engine, leaving
+  the GPU to the models. Smart Turn hears when you've finished speaking, so replies start sooner and pauses don't
+  cut you off.
 - **Contained by NOCA**: the coder's every command and file change goes through an NVIDIA NOCA sandbox to a
   workbench VM. Your Mac is touched only with your approval (copying a finished project to it, or running a command
   on it).
@@ -14,7 +19,7 @@ background, in an isolated workbench, and tells you how it went. Every model run
 ## Install
 
 Double-click **Install.command** (if macOS says it can't check it, right-click it and choose Open; or run
-`bash Install.command` in Terminal). It installs everything, downloads the three model cores (about 80 GB), sets up
+`bash Install.command` in Terminal). It installs everything, downloads the two model cores (about 60 GB), sets up
 the workbench VM and NOCA's sandboxes, builds the Qwen app, trains the wake phrase, and opens Qwen.
 
 It stops only for your password (Homebrew and Multipass need it) and for macOS's own permission prompts
@@ -23,8 +28,8 @@ It stops only for your password (Homebrew and Multipass need it) and for macOS's
 its personas, voice recordings, and the "Qwen wake up" model you trained, so you don't train it again. Expect an hour or more the first time, most of it downloading. If anything stops it,
 fix what it says and run it again: finished steps are skipped and downloads resume.
 
-Needs: a Mac with Apple silicon and macOS 14 or later; 64 GB of memory (it works with less, slowly); about 110 GB
-free.
+Needs: a Mac with Apple silicon and macOS 15 or later (Splash needs an M3 or newer and macOS 26.4+); 64 GB of
+memory (it works with less, slowly); about 90 GB free.
 
 ## Use
 
@@ -38,11 +43,13 @@ free.
   - **Home**: type to Qwen, approve or decline what's waiting, answer questions, follow projects and models.
   - **Plugins**: Qwen's cores and services, and MCP servers you add (read-only tools work at once; any other tool
     only once you trust it).
-  - **Devices**: phones and PCs that talk to Qwen over Tailscale (pair them here), and the machines it works on
-    (the workbench VM, and this Mac with its approval setting).
+  - **Devices**: phones and PCs that talk to Qwen over Tailscale (pair them here), the machines it works on (the
+    workbench VM, and this Mac with its approval setting), and voice ID: record 12 seconds, and a spoken "yes"
+    approves something only in your voice (an extra check; the app's buttons still work).
   - **Personas**: who Qwen sounds like. Edit the personality and voice, or give a persona a voice to clone from a
     clip you upload or record, with a statement of who is speaking and why you may use their voice. Personas from
-    the old assistant (`~/assistant-home`) come over with their recordings.
+    the old assistant (`~/assistant-home`) come over with their recordings. "Describe a voice" designs a new one
+    from a sentence (Qwen3-TTS VoiceDesign) and keeps it as the persona's voice.
 
 In Terminal, the command is `qwenbot` (not `qwen`, which Alibaba's Qwen Code already uses): `qwenbot doctor`
 checks everything; `qwenbot say "..."` and `qwenbot project "title" "brief"` work without talking; `qwenbot wakeword
@@ -54,14 +61,13 @@ train` retrains the wake phrase if you change it in `~/qwen-home/config/qwen.yam
 Qwen.app (corner panel, orb, tabs; microphone and speakers with echo cancellation)
   └─ qwenbot serve (the core, on 127.0.0.1)
        ├─ brain (Qwen4) ── tools: projects, approvals, personas, plugins, memory
-       ├─ runner ─ orchestrator (Glimmer) ─ coder (Cascade-3) ─ workspace ─ noca task send ─▶ NOCA sandbox ─▶ workbench VM
-       ├─ gateway (127.0.0.1:47610) ─ scheduler ─ one llama-server per core     ◀── NOCA's router (:8090)
-       └─ speech (Parakeet, Kokoro, Qwen3-TTS cloning), wake phrase, phone page (over Tailscale Serve)
+       ├─ runner ─ orchestrator (Glimmer) ─ coder (Glimmer) ─ workspace ─ noca task send ─▶ NOCA sandbox ─▶ workbench VM
+       ├─ gateway (127.0.0.1:47610) ─ scheduler ─ Splash (or llama.cpp) per core  ◀── NOCA's router (:8090)
+       └─ speech-server (Parakeet, Kokoro, voiceprints on the Neural Engine), Smart Turn, Qwen3-TTS cloning,
+          wake phrase, phone page (over Tailscale Serve)
 ```
 
-On a 64 GB Mac the three cores don't fit in memory together, so they share it: while you're talking the brain is
-loaded (and the orchestrator beside it); when Qwen dozes, the brain unloads and the orchestrator and coder run
-together. Coding pauses while you talk, and waking Qwen interrupts background model requests, which retry later.
+On a 64 GB Mac both cores stay loaded together (about 45 GB), so nothing swaps: coding carries on while you talk.
 See `docs/DESIGN.md`.
 
 ## For developers
