@@ -1,0 +1,218 @@
+"""Personas: who Qwen sounds and acts like, one YAML file each in ``~/qwen-home/personas`` (the Personas tab).
+
+A persona has a name, a personality (it shapes how the brain talks, never what Qwen may do), a reply style, and a
+voice: one of Kokoro's built-in voices, optionally with a clip of a voice to clone (Qwen3-TTS through mlx-audio,
+ported from the old project; the built-in voice speaks until the clone is ready, or if cloning is off).
+
+Guarantees:
+- A clip is accepted only with a statement of who is speaking and why you may use the voice (``rights``), at most
+  20 MB, in a format the speech engine reads; it's stored privately (chmod 600) beside the persona as
+  ``<slug>-voice.<ext>``, replacing that persona's previous clip.
+- Saving checks the file as loading does and writes it atomically; a new persona never overwrites another's file.
+- ``import_old`` brings personas (and their recordings) over from the old project's ``~/assistant-home``, once each,
+  never overwriting one that already exists here.
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .home import Home
+from .util.fsutil import PRIVATE, write_atomic
+
+BUILTIN_VOICES = ("af_heart", "af_bella", "af_nicole", "af_sarah", "af_sky", "am_adam", "am_michael", "am_onyx",
+                  "bf_emma", "bf_isabella", "bm_george", "bm_lewis")
+CLIP_TYPES = ("wav", "m4a", "mp3", "aiff", "flac")
+MAX_CLIP = 20 * 1024 * 1024
+_SLUG = re.compile(r"[^a-z0-9]+")
+
+DEFAULT = {
+    "name": "Qwen",
+    "personality": "You are calm, warm, and quietly capable, honest about what you don't know and what didn't work, "
+                   "and you never pretend to have done something you haven't.",
+    "reply_style": "Speak plainly and warmly, in one or two short sentences.",
+    "voice": {"builtin": "af_heart"},
+}
+
+
+class PersonaError(ValueError):
+    """A persona that can't be saved or loaded as it is; the message says what to change."""
+
+
+@dataclass
+class Voice:
+    builtin: str = "af_heart"
+    clip: str = ""
+    transcript: str = ""
+    rights: str = ""
+
+
+@dataclass
+class Persona:
+    slug: str
+    name: str
+    personality: str
+    reply_style: str
+    voice: Voice = field(default_factory=Voice)
+
+    def clip_path(self, home: Home) -> Path | None:
+        return (home.personas / self.voice.clip) if self.voice.clip else None
+
+    def public(self, home: Home) -> dict[str, Any]:
+        data = asdict(self)
+        path = self.clip_path(home)
+        data["voice"]["has_clip"] = bool(path and path.exists())
+        return data
+
+
+def slug_of(name: str) -> str:
+    return _SLUG.sub("-", name.lower()).strip("-")[:40] or "persona"
+
+
+class Personas:
+    def __init__(self, home: Home) -> None:
+        self.home = home
+        self.folder = home.personas
+
+    def seed(self) -> None:
+        self.folder.mkdir(parents=True, exist_ok=True)
+        if not any(self.folder.glob("*.yaml")):
+            self.save({**DEFAULT}, new=True)
+
+    def list(self) -> list[Persona]:
+        found = []
+        for path in sorted(self.folder.glob("*.yaml")):
+            try:
+                found.append(self.get(path.stem))
+            except PersonaError:
+                continue
+        return found
+
+    def get(self, slug: str) -> Persona:
+        path = self.folder / f"{slug_of(slug)}.yaml"
+        if not path.exists():
+            known = ", ".join(p.stem for p in sorted(self.folder.glob("*.yaml"))) or "none"
+            raise PersonaError(f"There's no persona called {slug} (there are: {known}).")
+        try:
+            raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except yaml.YAMLError as exc:
+            raise PersonaError(f"{path.name} isn't valid YAML ({exc}).") from None
+        return _build(path.stem, raw)
+
+    def save(self, data: dict[str, Any], *, new: bool = False) -> Persona:
+        persona = _build(slug_of(str(data.get("slug") or data.get("name") or "")), data)
+        path = self.folder / f"{persona.slug}.yaml"
+        if new and path.exists():
+            raise PersonaError(f"A persona called {persona.name} already exists; choose another name.")
+        if not new and path.exists():
+            old = self.get(persona.slug)
+            if not persona.voice.clip:
+                persona.voice.clip, persona.voice.rights = old.voice.clip, old.voice.rights
+                persona.voice.transcript = persona.voice.transcript or old.voice.transcript
+        if persona.voice.clip and not persona.voice.rights.strip():
+            raise PersonaError("A voice clip needs a statement of who is speaking and why you may use their voice.")
+        write_atomic(path, _dump(persona))
+        return persona
+
+    def duplicate(self, slug: str, name: str) -> Persona:
+        source = self.get(slug)
+        copy = {**asdict(source), "name": name, "slug": slug_of(name)}
+        if source.voice.clip:
+            src = self.folder / source.voice.clip
+            if src.exists():
+                target = f"{slug_of(name)}-voice{src.suffix}"
+                shutil.copyfile(src, self.folder / target)
+                (self.folder / target).chmod(PRIVATE)
+                copy["voice"]["clip"] = target
+        return self.save(copy, new=True)
+
+    def delete(self, slug: str, *, active: str) -> None:
+        persona = self.get(slug)
+        if persona.slug == slug_of(active):
+            raise PersonaError("That persona is the one in use; switch to another first.")
+        (self.folder / f"{persona.slug}.yaml").unlink()
+        if persona.voice.clip:
+            (self.folder / persona.voice.clip).unlink(missing_ok=True)
+
+    def add_clip(self, slug: str, data: bytes, kind: str, *, transcript: str, rights: str) -> Persona:
+        persona = self.get(slug)
+        kind = kind.lower().lstrip(".")
+        if kind not in CLIP_TYPES:
+            raise PersonaError(f"Use a {', '.join(CLIP_TYPES)} file.")
+        if not data or len(data) > MAX_CLIP:
+            raise PersonaError("A clip must be between a few seconds and 20 MB.")
+        if len(rights.strip()) < 8:
+            raise PersonaError("Say who is speaking in the clip and why you may use their voice.")
+        for old in self.folder.glob(f"{persona.slug}-voice.*"):
+            old.unlink()
+        name = f"{persona.slug}-voice.{kind}"
+        write_atomic(self.folder / name, data, mode=PRIVATE)
+        persona.voice = Voice(persona.voice.builtin, name, transcript.strip()[:1000], rights.strip()[:500])
+        write_atomic(self.folder / f"{persona.slug}.yaml", _dump(persona))
+        return persona
+
+    def import_old(self, old_root: Path) -> list[str]:
+        folder = Path(old_root).expanduser() / "config" / "personas"
+        imported: list[str] = []
+        for path in sorted(folder.glob("*.yaml")) if folder.is_dir() else []:
+            try:
+                raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            except (OSError, yaml.YAMLError):
+                continue
+            slug = slug_of(str(raw.get("name") or path.stem))
+            if (self.folder / f"{slug}.yaml").exists():
+                continue
+            voice = raw.get("voice") or {}
+            data = {"name": raw.get("name") or path.stem, "personality": raw.get("role_prompt") or "",
+                    "reply_style": raw.get("reply_style") or "", "voice": {"builtin": voice.get("builtin") or
+                                                                           "af_heart"}}
+            try:
+                self.save(data, new=True)
+            except PersonaError:
+                continue
+            recording = str(voice.get("recording") or "").strip()
+            rights = str(voice.get("rights") or "").strip()
+            source = folder / recording if recording else None
+            if source and source.is_file() and rights:
+                try:
+                    self.add_clip(slug, source.read_bytes(), source.suffix, transcript=str(
+                        voice.get("transcript") or ""), rights=rights)
+                except PersonaError:
+                    pass
+            imported.append(slug)
+        return imported
+
+
+def _build(slug: str, raw: dict[str, Any]) -> Persona:
+    if not isinstance(raw, dict):
+        raise PersonaError("A persona file holds `key: value` lines.")
+    name = str(raw.get("name") or "").strip()
+    if not name or len(name) > 40:
+        raise PersonaError("A persona needs a name of 1 to 40 characters.")
+    personality = " ".join(str(raw.get("personality") or "").split())
+    style = " ".join(str(raw.get("reply_style") or "").split())
+    if len(personality) > 2000 or len(style) > 400:
+        raise PersonaError("Keep the personality under 2,000 characters and the reply style under 400.")
+    voice_raw = raw.get("voice") if isinstance(raw.get("voice"), dict) else {}
+    builtin = str(voice_raw.get("builtin") or "af_heart")
+    if builtin not in BUILTIN_VOICES:
+        raise PersonaError(f"{builtin} isn't one of the built-in voices ({', '.join(BUILTIN_VOICES)}).")
+    clip = str(voice_raw.get("clip") or "")
+    if clip and ("/" in clip or clip.startswith(".")):
+        raise PersonaError("A clip is a file name next to the persona, not a path.")
+    voice = Voice(builtin, clip, str(voice_raw.get("transcript") or ""), str(voice_raw.get("rights") or ""))
+    return Persona(slug_of(slug or name), name, personality, style, voice)
+
+
+def _dump(persona: Persona) -> str:
+    data = asdict(persona)
+    data.pop("slug")
+    header = ("# A Qwen persona. The personality shapes how Qwen talks, never what it may do. A voice clip needs a\n"
+              "# statement of who is speaking and why you may use their voice (voice.rights).\n")
+    return header + yaml.safe_dump(data, sort_keys=False, allow_unicode=True)

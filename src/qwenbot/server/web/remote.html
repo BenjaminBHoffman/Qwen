@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Qwen</title>
+<link rel="stylesheet" href="/remote/remote.css">
+<script src="/remote/remote.js" defer></script>
+</head>
+<body>
+<main>
+  <section id="pair" hidden>
+    <h1>Pair this device</h1>
+    <p>On your Mac, open Qwen's Devices tab and choose Pair a device. Enter the code it shows.</p>
+    <label>Code <input id="code" autocomplete="one-time-code" autocapitalize="characters" placeholder="ABCD-EFGH"></label>
+    <label>This device's name <input id="device" placeholder="iPhone"></label>
+    <button id="pair-button">Pair</button>
+    <p id="pair-error" class="error" aria-live="polite"></p>
+  </section>
+  <section id="talk" hidden>
+    <div id="orb" aria-hidden="true"></div>
+    <p id="heard" class="heard"></p>
+    <p id="reply" class="reply" aria-live="polite"></p>
+    <button id="hold">Hold to talk</button>
+    <form id="type-form">
+      <input id="typed" placeholder="Or type to Qwen" autocomplete="off">
+      <button type="submit">Send</button>
+    </form>
+    <h2>Waiting for you</h2>
+    <ul id="approvals"><li class="muted">Nothing.</li></ul>
+    <h2>Projects</h2>
+    <ul id="projects"><li class="muted">None yet.</li></ul>
+  </section>
+</main>
+</body>
+</html>

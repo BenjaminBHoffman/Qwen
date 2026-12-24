@@ -1,0 +1,19 @@
+:root { color-scheme: light dark; --bg: #f6f5f2; --fg: #1d1d1f; --muted: #6e6e73; --accent: #5b5bd6; --card: #ffffff; }
+@media (prefers-color-scheme: dark) { :root { --bg: #111114; --fg: #f2f2f5; --muted: #9a9aa2; --accent: #8d8dff; --card: #1c1c21; } }
+* { box-sizing: border-box; }
+body { margin: 0; font: 17px/1.5 -apple-system, system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+main { max-width: 520px; margin: 0 auto; padding: 24px 18px 48px; }
+h1 { font-size: 22px; font-weight: 600; } h2 { font-size: 15px; color: var(--muted); font-weight: 600; margin-top: 28px; }
+label { display: block; margin: 12px 0; color: var(--muted); font-size: 15px; }
+input { width: 100%; padding: 12px; font-size: 17px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--fg) 15%, transparent); background: var(--card); color: var(--fg); }
+button { padding: 12px 18px; font-size: 17px; border-radius: 12px; border: 0; background: var(--accent); color: white; }
+#hold { width: 100%; padding: 22px; font-size: 19px; margin: 18px 0; touch-action: none; user-select: none; -webkit-user-select: none; }
+#hold.on { filter: brightness(1.2); }
+#orb { width: 120px; height: 120px; margin: 12px auto; border-radius: 50%; background: radial-gradient(circle at 40% 35%, #fff 0%, var(--accent) 45%, transparent 72%); opacity: .75; transition: transform .25s, opacity .25s; }
+#orb.speaking { transform: scale(1.15); opacity: 1; } #orb.thinking { opacity: .45; }
+#type-form { display: flex; gap: 8px; } #type-form input { flex: 1; }
+ul { list-style: none; padding: 0; } li { background: var(--card); border-radius: 12px; padding: 12px 14px; margin: 8px 0; }
+li .actions { margin-top: 8px; display: flex; gap: 8px; } li .actions button { padding: 8px 14px; font-size: 15px; }
+.muted { color: var(--muted); background: transparent; padding-left: 0; } .heard { color: var(--muted); min-height: 1.5em; } .reply { font-size: 19px; min-height: 1.5em; }
+.error { color: #d03b3b; min-height: 1.5em; }
+@media (prefers-reduced-motion: reduce) { #orb { transition: none; } }

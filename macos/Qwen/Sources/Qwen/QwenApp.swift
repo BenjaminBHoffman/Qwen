@@ -1,7 +1,6 @@
-// Qwen.app (Q-APP1, Q-APP2): a menu bar item, and a window opened from it. No Dock icon (LSUIElement in
-// Info.plist). The window is an AppKit window made on demand, so nothing opens by itself at login; a menu bar app
-// isn't frontmost on its own, and verified December 22, 2026, only activate(ignoringOtherApps:) reliably brings
-// its window forward on macOS 14 (the newer activate() leaves it behind other apps), so that's what's used.
+// Qwen.app: a small floating panel in a corner of the screen, with the orb on top and, when expanded, the Home,
+// Plugins, Devices, and Personas tabs. No Dock icon (LSUIElement); a menu bar item shows, hides, and quits it.
+// The panel floats over other windows on every Space, can be dragged, and snaps to the nearest corner when dropped.
 import AppKit
 import QwenKit
 import SwiftUI
@@ -11,10 +10,8 @@ struct QwenApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
     var body: some Scene {
-        MenuBarExtra {
-            MenuContent(model: delegate.model)
-        } label: {
-            MenuLabel(model: delegate.model)
+        MenuBarExtra("Qwen", systemImage: "circle.hexagongrid.circle") {
+            MenuContent(model: delegate.model, panel: delegate.panel)
         }
     }
 }
@@ -22,9 +19,11 @@ struct QwenApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     lazy var model = AppModel()
+    lazy var panel = CornerPanelController(model: model)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         model.start()
+        panel.show()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -32,67 +31,109 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-@MainActor
-final class MainWindow {
-    private var window: NSWindow?
-
-    var isVisible: Bool { window?.isVisible ?? false }
-
-    func show(model: AppModel) {
-        if window == nil {
-            let made = NSWindow(contentViewController: NSHostingController(rootView: MainView(model: model)))
-            made.title = "Qwen"
-            made.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-            made.setContentSize(NSSize(width: 780, height: 580))
-            made.isReleasedWhenClosed = false
-            made.center()
-            window = made
-        }
-        NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
-    }
-}
-
-/// The menu bar item's look (Q-APP2): the state's symbol, and the working count beside it.
-struct MenuLabel: View {
-    @ObservedObject var model: AppModel
-
-    var body: some View {
-        let look = model.look
-        if let count = look.count {
-            Label("\(count)", systemImage: look.symbol)
-                .labelStyle(.titleAndIcon)
-        } else {
-            Image(systemName: look.symbol)
-        }
-    }
-}
-
-/// The menu (Q-APP2): Wake, Doze, Sleep, Talk, the current task, and Open Qwen.
 struct MenuContent: View {
     @ObservedObject var model: AppModel
+    let panel: CornerPanelController
 
     var body: some View {
-        Text(model.look.label)
-        if !model.currentTask.isEmpty {
-            Text("Working on: \(model.currentTask)")
-        }
+        Text(model.statusLine)
         if !model.problem.isEmpty {
             Text(model.problem)
         }
         Divider()
-        Button("Talk") { model.lifecycle("wake", listen: true) }
-        Button("Wake") { model.lifecycle("wake") }
-        Button("Doze") { model.lifecycle("doze") }
-        Button("Sleep") { model.lifecycle("sleep") }
-        if let approvals = model.summary?.approvals, approvals > 0 {
-            Divider()
-            Button(approvals == 1 ? "One thing needs your approval..." : "\(approvals) things need your approval...") {
-                model.openWindow(.tasks)
+        Button(panel.isVisible ? "Hide Qwen" : "Show Qwen") { panel.toggle() }
+        Button("Talk") { model.talk() }
+        Menu("Corner") {
+            ForEach(Corner.allCases, id: \.self) { corner in
+                Button(corner.rawValue.replacingOccurrences(of: "-", with: " ").capitalized) {
+                    model.setCorner(corner)
+                }
             }
         }
+        Toggle("Start at login", isOn: Binding(get: { LoginItem.enabled },
+                                               set: { model.problem = LoginItem.set($0) }))
         Divider()
-        Button("Open Qwen") { model.openWindow() }
         Button("Quit Qwen") { NSApplication.shared.terminate(nil) }
+    }
+}
+
+/// A borderless panel that can still take typing (for the tabs' text fields).
+final class FloatingPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+final class CornerPanelController: NSObject, NSWindowDelegate {
+    static let compact = CGSize(width: 196, height: 196)
+    static let expanded = CGSize(width: 380, height: 620)
+
+    private let model: AppModel
+    private var panel: FloatingPanel?
+    private var snapWork: DispatchWorkItem?
+    private var placing = false
+
+    init(model: AppModel) {
+        self.model = model
+        super.init()
+        model.onLayoutChange = { [weak self] in self?.place(animated: true) }
+    }
+
+    var isVisible: Bool { panel?.isVisible ?? false }
+
+    func show() {
+        if panel == nil {
+            let made = FloatingPanel(contentRect: CGRect(origin: .zero, size: Self.compact),
+                                     styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
+                                     backing: .buffered, defer: false)
+            made.isFloatingPanel = true
+            made.level = .floating
+            made.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            made.isMovableByWindowBackground = true
+            made.backgroundColor = .clear
+            made.isOpaque = false
+            made.hasShadow = true
+            made.hidesOnDeactivate = false
+            made.delegate = self
+            let host = NSHostingView(rootView: PanelView(model: model))
+            host.wantsLayer = true
+            made.contentView = host
+            panel = made
+        }
+        place(animated: false)
+        panel?.orderFrontRegardless()
+    }
+
+    func toggle() {
+        if isVisible {
+            panel?.orderOut(nil)
+        } else {
+            show()
+        }
+    }
+
+    func place(animated: Bool) {
+        guard let panel = panel, let screen = panel.screen ?? NSScreen.main else { return }
+        let size = model.expanded ? Self.expanded : Self.compact
+        let origin = model.corner.origin(for: size, in: screen.visibleFrame)
+        placing = true
+        panel.setFrame(CGRect(origin: origin, size: size), display: true, animate: animated)
+        placing = false
+        if model.expanded {
+            panel.makeKey()
+        }
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        guard !placing, let panel = panel else { return }
+        snapWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, let screen = panel.screen ?? NSScreen.main else { return }
+            let corner = Corner.nearest(to: panel.frame, in: screen.visibleFrame)
+            self.model.setCorner(corner)
+            self.place(animated: true)
+        }
+        snapWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 }

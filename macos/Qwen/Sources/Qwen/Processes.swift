@@ -1,34 +1,35 @@
-// Where the core is, and the processes the app runs for it (Q-APP5, Q-WAKE2): the voice server
-// (`assistant voice --serve`, which itself starts and stops the local models as the lifecycle requires) and the
-// wake listener (`assistant wakeword listen --parent <the app>`). Both are the app's own children, started with
-// Process (posix_spawn), so macOS counts their microphone and Full Disk Access as the app's (Q-RISK3; verified
-// December 22, 2026: a plain child inherits its parent as the responsible process, unlike one started through
-// launchd or `open`). A child that exits is started again, soon and then later, at most three times in five
-// minutes; after that the app shows the last line of its log and waits for the owner.
+// The processes the app runs for Qwen (ported from the old project): the core (`qwenbot serve`, which starts and
+// stops the model servers itself) and the wake listener (`qwenbot wakeword listen --parent <the app>`). Both are the
+// app's own children, started with Process (posix_spawn), so macOS counts their microphone use as the app's. A child
+// that exits is started again, soon and then later, at most three times in five minutes; after that the app shows
+// the last line of its log and waits for the owner.
 import Foundation
 import ServiceManagement
 
-/// The home folder and the `assistant` command: the app's own setting, else what build.sh wrote into Info.plist.
+/// The home folder and the `qwenbot` command: the app's own setting, else what build.sh wrote into Info.plist.
 struct Paths: Equatable {
     var home: URL
-    var assistant: URL?
+    var command: URL?
 
-    /// launchd's PATH for the core's agents (core/launchd.py's PATH): Homebrew, TeX, then the system's.
-    static let searchPath = "/opt/homebrew/bin:/usr/local/bin:/Library/TeX/texbin:/usr/bin:/bin:/usr/sbin:/sbin"
+    /// The children's PATH: Homebrew, NOCA's ~/.local/bin, then the system's.
+    static var searchPath: String {
+        "/opt/homebrew/bin:/usr/local/bin:\(NSHomeDirectory())/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    }
 
     static func current(defaults: UserDefaults = .standard, info: [String: Any] = Bundle.main.infoDictionary ?? [:])
         -> Paths {
-        let homeText = defaults.string(forKey: "home") ?? (info["QwenHome"] as? String) ?? "~/assistant-home"
-        let assistantText = defaults.string(forKey: "assistant") ?? (info["QwenAssistant"] as? String) ?? ""
+        let homeText = defaults.string(forKey: "home") ?? (info["QwenHome"] as? String) ?? "~/qwen-home"
+        var commandText = defaults.string(forKey: "command") ?? (info["QwenCommand"] as? String) ?? ""
         let home = URL(fileURLWithPath: (homeText as NSString).expandingTildeInPath)
-        var assistant: URL?
-        if !assistantText.isEmpty {
-            let path = (assistantText as NSString).expandingTildeInPath
-            if FileManager.default.isExecutableFile(atPath: path) {
-                assistant = URL(fileURLWithPath: path)
-            }
+        if commandText.isEmpty {
+            commandText = home.appendingPathComponent("venv/bin/qwenbot").path
         }
-        return Paths(home: home, assistant: assistant)
+        var command: URL?
+        let path = (commandText as NSString).expandingTildeInPath
+        if FileManager.default.isExecutableFile(atPath: path) {
+            command = URL(fileURLWithPath: path)
+        }
+        return Paths(home: home, command: command)
     }
 
     /// The children's environment: the app's, with launchd's PATH, the home folder, and unbuffered output, so each
@@ -36,7 +37,8 @@ struct Paths: Equatable {
     var environment: [String: String] {
         var values = ProcessInfo.processInfo.environment
         values["PATH"] = Paths.searchPath
-        values["ASSISTANT_HOME"] = home.path
+        values["QWEN_HOME"] = home.path
+        values["DOCKER_HOST"] = "unix://\(NSHomeDirectory())/.colima/default/docker.sock"
         values["PYTHONUNBUFFERED"] = "1"
         return values
     }
@@ -186,7 +188,7 @@ final class ChildProcess {
     }
 }
 
-/// Starting Qwen at login (Q-APP1), through ServiceManagement's main-app service (macOS 13 and later). Verified
+/// Starting Qwen at login, through ServiceManagement's main-app service (macOS 13 and later). Verified
 /// December 22, 2026: `register()` can report an error even when the item ends up registered, so the status is
 /// read again after it, and "requires approval" sends the owner to System Settings.
 enum LoginItem {

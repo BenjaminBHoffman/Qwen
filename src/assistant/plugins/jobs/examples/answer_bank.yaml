@@ -1,7 +1,0 @@
-# Answers to questions that come up on many applications, by question as the form asks it. Per-company answers go
-# under by_company. The review screen adds answers here when you choose "remember this answer".
-answers:
-  # "Years of experience with Python": "6"
-by_company:
-  # Acme:
-  #   "Why do you want to work at Acme?": "..."

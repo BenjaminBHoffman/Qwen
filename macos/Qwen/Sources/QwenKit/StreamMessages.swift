@@ -1,4 +1,4 @@
-// The audio stream's protocol (voice/stream.py; Q-APP4, Q-APP6), from the app's side. The app sends a hello with
+// The audio stream's protocol (voice/stream.py), from the app's side. The app sends a hello with
 // its audio's rate, format, and channels, then audio; `played` as each sentence ends, `stop`, `text`, and `ack`.
 // The core sends JSON messages, and after each `say` with audio, one binary message: that sentence as WAV.
 import Foundation

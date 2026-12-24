@@ -1,4 +1,4 @@
-// The app's own audio (Q-APP4, Q-CONV6): the microphone and the speakers through one AVAudioEngine with Apple's
+// The app's own audio (ported from the old project): the microphone and the speakers through one AVAudioEngine with Apple's
 // voice processing, so what Qwen says is taken out of what the microphone hears and the owner can talk over it.
 // Verified December 22, 2026 (docs/DESIGN.md): voice processing must be turned on while the engine is stopped, and
 // then on both nodes; its microphone format can have 3 to 9 channels, of which channel 0 is the processed one, and a
@@ -62,6 +62,12 @@ final class AudioIO {
     private(set) var problem = ""
     var onPlayed: (@MainActor (Int) -> Void)?
     var onChanged: (@MainActor () -> Void)?
+    /// The loudness of what the microphone hears (`output` false) or of what plays (`output` true), 0...1, about
+    /// twenty times a second each: the orb ripples with your voice and swells with Qwen's. The audio threads never
+    /// read the main thread's state; the handler, on the main thread, decides which level to show.
+    var onLevel: (@MainActor (Double, Bool) -> Void)?
+    private let levelLock = NSLock()
+    private var lastLevel: [Bool: Date] = [:]
 
     var playing: Bool { !pending.isEmpty }
     var running: Bool { engine.isRunning }
@@ -84,6 +90,9 @@ final class AudioIO {
         }
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: playFormat)
+        engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+            self?.report(level: rms(firstChannel(buffer)), output: true)
+        }
         tap()
         engine.prepare()
         observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine,
@@ -167,6 +176,7 @@ final class AudioIO {
 
     private func captured(_ samples: [Float]) {
         guard capturing, !samples.isEmpty else { return }
+        report(level: rms(samples), output: false)
         if let resampler = micResampler {
             let data = resampler.data(samples)
             if !data.isEmpty {
@@ -278,6 +288,20 @@ final class AudioIO {
         }
     }
 
+    private func report(level: Float, output: Bool) {
+        let now = Date()
+        levelLock.lock()
+        let due = now.timeIntervalSince(lastLevel[output] ?? .distantPast) > 0.05
+        if due { lastLevel[output] = now }
+        levelLock.unlock()
+        guard due else { return }
+        let scaled = min(1.0, Double(level) * 8.0)
+        let handler = onLevel
+        Task { @MainActor in
+            handler?(scaled, output)
+        }
+    }
+
     private func notify() {
         let handler = onChanged
         Task { @MainActor in
@@ -307,7 +331,7 @@ final class StreamSession {
     func connect(to address: ServerAddress) {
         guard socket == nil, let url = URL(string: "ws://127.0.0.1:\(address.port)/api/stream") else { return }
         var request = URLRequest(url: url, timeoutInterval: 10)
-        request.setValue(address.token, forHTTPHeaderField: "X-Assistant-Token")
+        request.setValue(address.token, forHTTPHeaderField: "X-Qwen-Token")
         let task = session.webSocketTask(with: request)
         task.maximumMessageSize = 8 * 1024 * 1024
         socket = task

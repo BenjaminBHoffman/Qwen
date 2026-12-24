@@ -1,7 +1,7 @@
 // swift-tools-version:5.9
-// Qwen.app (Q-APP1 to Q-APP6, Q-LOC1, Q-LOC2; phase Q7). Built with `./build.sh` (xcodebuild), which wraps the
-// executable in an app bundle and signs it; `swift test` (or `./build.sh --test`) runs QwenKit's tests.
-// Swift 5 language mode: the tools version keeps it, so newer compilers don't apply Swift 6's checks here.
+// Qwen.app: the corner panel, the orb, and the Plugins, Devices, and Personas tabs. Built with ./build.sh, which
+// uses `swift build` (Apple's command line tools are enough), wraps the executable in an app bundle, and signs it.
+// QwenKit holds what tests can check without the Mac's devices; `swift test` runs them (that part needs Xcode).
 import PackageDescription
 
 let package = Package(
@@ -14,6 +14,6 @@ let package = Package(
     targets: [
         .target(name: "QwenKit"),
         .executableTarget(name: "Qwen", dependencies: ["QwenKit"]),
-        .testTarget(name: "QwenKitTests", dependencies: ["QwenKit"], resources: [.copy("Fixtures")]),
+        .testTarget(name: "QwenKitTests", dependencies: ["QwenKit"]),
     ]
 )

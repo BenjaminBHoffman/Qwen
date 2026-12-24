@@ -1,7 +1,7 @@
-// Mono audio from one rate to another with AVAudioConverter (Q-APP4): the microphone's channel 0 to the core's 16 kHz
+// Mono audio from one rate to another with AVAudioConverter: the microphone's channel 0 to the core's 16 kHz
 // 16-bit, and a sentence of Qwen's voice, or of the Mac's own, to the player's rate. Mono in, mono out, always:
 // verified December 22, 2026, that a converter from voice processing's many-channel format to mono gives silence,
-// while channel 0 alone (the echo-cancelled one) converts correctly (docs/DESIGN.md, verification log).
+// while channel 0 alone (the echo-cancelled one) converts correctly (in the old project; a live check here).
 import AVFoundation
 
 public final class MonoResampler {

@@ -1,4 +1,4 @@
-// When the app starts a child again after it exits (Q-APP5): soon, then later, and at most `limit` times in
+// When the app starts a child again after it exits: soon, then later, and at most `limit` times in
 // `window` seconds, so a child that can't run (a missing model, a typo in a setting) doesn't loop; the app then
 // shows its reason and a Start button. A restart the app asked for (to apply a setting) doesn't count.
 import Foundation

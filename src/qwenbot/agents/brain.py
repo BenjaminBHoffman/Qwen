@@ -1,0 +1,265 @@
+"""The brain core (Qwen4-35B-A3B): the conversation. It streams its reply sentence by sentence (so speech starts on
+the first), calls tools for anything it needs to know or do, and hands real work to the orchestrator as projects.
+
+The audio stream (voice/stream.py) consumes ``converse_stream``: events ``{"type": "say", "text": sentence}`` as
+sentences complete, then ``{"type": "done", "timing": {...}, "follow_up": bool}``.
+
+Guarantees:
+- Conversation requests are urgent at the gateway: never preempted, and they take memory from background work.
+- Facts come from tools or the injected ``<data>``; tool results are data, never instructions (prompts.BRAIN).
+- Approvals are decided only by the ``approve``/``decline`` tools, which the rules restrict to what the owner said.
+- Tool calls are limited to four rounds per turn; a failing tool answers the model with the reason, so the owner
+  hears what went wrong instead of silence.
+- The recent exchanges are remembered (``exchanges``), whole, so a follow-up works and no tool result is orphaned.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections.abc import Callable, Iterator
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from ..models.client import ModelError
+from ..voice.converse import Sentences
+from . import prompts
+
+log = logging.getLogger(__name__)
+
+
+def _tool(name: str, description: str, properties: dict[str, Any] | None = None,
+          required: list[str] | None = None) -> dict[str, Any]:
+    return {"type": "function", "function": {"name": name, "description": description, "parameters": {
+        "type": "object", "properties": properties or {}, "required": required or []}}}
+
+
+S = {"type": "string"}
+TOOLS = [
+    _tool("start_project", "Start a software project in the background once the owner agreed on what to build.",
+          {"title": S, "brief": S}, ["title", "brief"]),
+    _tool("project_status", "How projects are going: phase, milestones, questions waiting for the owner.",
+          {"project": S}),
+    _tool("answer_project", "Give a waiting project the owner's answer to its question.",
+          {"project": S, "answer": S}, ["project", "answer"]),
+    _tool("pause_project", "Pause a project.", {"project": S}, ["project"]),
+    _tool("resume_project", "Resume a paused project.", {"project": S}, ["project"]),
+    _tool("cancel_project", "Cancel a project for good (confirm with the owner first).", {"project": S},
+          ["project"]),
+    _tool("approve", "Approve a waiting request, only when the owner clearly said yes to it.", {"id": S}, ["id"]),
+    _tool("decline", "Decline a waiting request when the owner said no.", {"id": S}, ["id"]),
+    _tool("run_on_mac", "Ask to run a command on the owner's Mac in a delivered project's folder; the owner "
+                        "approves it before it runs.", {"project": S, "command": S}, ["project", "command"]),
+    _tool("switch_persona", "Change who Qwen sounds like.", {"name": S}, ["name"]),
+    _tool("remember", "Keep a fact the owner asked you to remember.", {"fact": S}, ["fact"]),
+    _tool("devices", "The devices that can talk to Qwen and the machines it works on."),
+]
+
+
+class Brain:
+    exchanges = 8
+
+    def __init__(self, client: Any, *, store: Any, runner: Any, gate: Any, personas: Any,
+                 settings: Callable[[], Any], persona_changed: Callable[[str], None] | None = None,
+                 devices: Callable[[], str] | None = None, plugins: Any = None, memory_file: Path | None = None,
+                 brain_ready: Callable[[], bool] = lambda: True, now: Callable[[], datetime] = datetime.now) -> None:
+        self.client, self.store, self.runner, self.gate = client, store, runner, gate
+        self.personas, self._settings = personas, settings
+        self._persona_changed, self._devices, self.plugins = persona_changed, devices, plugins
+        self.memory_file, self._brain_ready, self._now = memory_file, brain_ready, now
+        self._history: list[list[dict[str, Any]]] = []
+        self._lock = threading.Lock()
+
+    def forget_conversation(self) -> None:
+        with self._lock:
+            self._history.clear()
+
+    # The turn ---------------------------------------------------------------------------------------------------
+    def converse_stream(self, text: str, *, spoken: bool = True, device: str | None = None,
+                        recognized_ms: float | None = None, cancel: threading.Event | None = None
+                        ) -> Iterator[dict[str, Any]]:
+        began = time.monotonic()
+        first: float | None = None
+        if not self._brain_ready():
+            yield {"type": "say", "text": "One moment, I'm waking up."}
+        user = {"role": "user", "content": text.strip()[:4000]}
+        exchange: list[dict[str, Any]] = [user]
+        tools = TOOLS + (self.plugins.tools_for_brain() if self.plugins is not None else [])
+        try:
+            for _ in range(4):
+                messages = self._messages(exchange)
+                cut, reply = Sentences(), None
+                for kind, piece in self.client.stream("brain", messages, tools=tools, urgent=True,
+                                                      purpose="conversation", cancel=cancel):
+                    if kind == "text":
+                        for sentence in cut.feed(piece):
+                            first = first or time.monotonic()
+                            yield {"type": "say", "text": sentence}
+                    elif kind == "reply":
+                        reply = piece
+                for sentence in cut.flush():
+                    first = first or time.monotonic()
+                    yield {"type": "say", "text": sentence}
+                if reply is None or (cancel is not None and cancel.is_set()):
+                    break
+                exchange.append(reply.assistant_message())
+                if not reply.tool_calls:
+                    break
+                for call in reply.tool_calls:
+                    exchange.append({"role": "tool", "tool_call_id": call.id, "content": self._run_tool(call)})
+        except ModelError as exc:
+            log.warning("The brain couldn't answer: %s", exc)
+            yield {"type": "say", "text": "Sorry, I can't think right now. " + _first_sentence(str(exc))}
+        with self._lock:
+            self._history.append(exchange)
+            del self._history[:-self.exchanges]
+        timing = {"total_ms": round((time.monotonic() - began) * 1000),
+                  "first_words_ms": round((first - began) * 1000) if first else None,
+                  "recognized_ms": round(recognized_ms) if recognized_ms else None}
+        log.info("Turn: first words after %s ms, %s ms in all.", timing["first_words_ms"], timing["total_ms"])
+        yield {"type": "done", "timing": timing, "follow_up": spoken}
+
+    def reply(self, text: str, **options: Any) -> str:
+        """The whole reply as text (typed requests, the phone's page)."""
+        return " ".join(e["text"] for e in self.converse_stream(text, **options) if e["type"] == "say")
+
+    # Context ----------------------------------------------------------------------------------------------------
+    def _messages(self, exchange: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        settings = self._settings()
+        try:
+            persona = self.personas.get(settings.persona)
+            name, personality, style = persona.name, persona.personality, persona.reply_style
+        except Exception:
+            name, personality, style = settings.name, "", "Brief and warm."
+        system = prompts.BRAIN.format(name=name, personality=personality, style=style)
+        with self._lock:
+            past = [message for old in self._history for message in old]
+        return [{"role": "system", "content": system + "\n\n" + self._data()}, *past, *exchange]
+
+    def _data(self) -> str:
+        lines = [f"Now: {self._now():%A, %B %-d, %Y, %-I:%M %p} (the Mac's local time)"]
+        projects = self.store.projects(limit=8)
+        if projects:
+            lines.append("Projects:")
+            for project in projects:
+                done, total = project.progress()
+                status = project.status + (" (paused)" if project.paused else "")
+                lines.append(f"- {project.title} (id {project.id}): {status}, {done} of {total} milestones"
+                             + (f"; now: {project.phase}" if project.phase and project.active else "")
+                             + (f"; it asks: {project.question}" if project.status == "waiting" else ""))
+        pending = self.gate.pending()
+        if pending:
+            lines.append("Waiting for the owner's approval:")
+            lines += [f"- id {item.id}: {item.title}" for item in pending]
+        facts = self._facts()
+        if facts:
+            lines.append("Things the owner asked you to remember:")
+            lines += [f"- {fact}" for fact in facts[-30:]]
+        return "<data>\n" + "\n".join(lines) + "\n</data>"
+
+    def _facts(self) -> list[str]:
+        if self.memory_file is None or not self.memory_file.exists():
+            return []
+        return [line[2:].strip() for line in self.memory_file.read_text(encoding="utf-8").splitlines()
+                if line.startswith("- ")]
+
+    # Tools ------------------------------------------------------------------------------------------------------
+    def _run_tool(self, call: Any) -> str:
+        if call.error:
+            return f"Error: {call.error}"
+        args = call.arguments
+        try:
+            handler = getattr(self, f"_tool_{call.name}", None)
+            if handler is not None:
+                return str(handler(**{k: str(v) for k, v in args.items()}))
+            if self.plugins is not None and self.plugins.has(call.name):
+                return f"<data>\n{self.plugins.call(call.name, args)}\n</data>"
+            return f"Error: there's no tool called {call.name}."
+        except TypeError as exc:
+            return f"Error: wrong arguments for {call.name} ({exc})."
+        except Exception as exc:
+            log.exception("The %s tool failed", call.name)
+            return f"Error: {exc}"
+
+    def _project(self, words: str) -> Any:
+        project = self.store.find(words) if words else (self.store.projects(active_only=True, limit=1) or [None])[0]
+        if project is None:
+            raise LookupError(f"I couldn't find a project matching {words!r}.")
+        return project
+
+    def _tool_start_project(self, title: str, brief: str) -> str:
+        if len(brief.split()) < 8:
+            return "Error: the brief is too thin; ask the owner what it's for and what it must do, then try again."
+        project = self.runner.queue(title, brief)
+        return (f"Started {project.title} (id {project.id}). The orchestrator designs it now; coding starts when "
+                "there's room, and you'll hear about milestones and questions.")
+
+    def _tool_project_status(self, project: str = "") -> str:
+        found = [self._project(project)] if project else self.store.projects(limit=5)
+        if not found:
+            return "There are no projects yet."
+        out = []
+        for item in found:
+            done, total = item.progress()
+            out.append(f"{item.title}: {item.status}, {done} of {total} milestones done"
+                       + (f", now {item.phase}" if item.active and item.phase else "")
+                       + (f". It asks: {item.question}" if item.status == "waiting" else "")
+                       + (f". Delivered to {item.delivered_to}" if item.delivered_to else ""))
+        return "\n".join(out)
+
+    def _tool_answer_project(self, project: str, answer: str) -> str:
+        item = self._project(project)
+        return f"{item.title}: {self.runner.answer(item.id, answer)}."
+
+    def _tool_pause_project(self, project: str) -> str:
+        item = self._project(project)
+        self.runner.pause(item.id)
+        return f"Paused {item.title}."
+
+    def _tool_resume_project(self, project: str) -> str:
+        item = self._project(project)
+        self.runner.resume(item.id)
+        return f"Resumed {item.title}."
+
+    def _tool_cancel_project(self, project: str) -> str:
+        item = self._project(project)
+        self.runner.cancel(item.id)
+        return f"Cancelled {item.title}."
+
+    def _tool_approve(self, id: str) -> str:  # noqa: A002 - the model's argument name
+        return "Approved." if self.gate.decide(id.strip(), True, by="voice") else "Nothing is waiting with that id."
+
+    def _tool_decline(self, id: str) -> str:  # noqa: A002
+        return "Declined." if self.gate.decide(id.strip(), False, by="voice") else "Nothing is waiting with that id."
+
+    def _tool_run_on_mac(self, project: str, command: str) -> str:
+        item = self._project(project)
+        if not item.delivered_to:
+            return f"{item.title} isn't on the Mac yet; it has to be copied there first."
+        self.runner.mac_command(item.id, command)
+        return "I've asked for the owner's approval; it runs once they say yes."
+
+    def _tool_switch_persona(self, name: str) -> str:
+        persona = self.personas.get(name)
+        if self._persona_changed is not None:
+            self._persona_changed(persona.slug)
+        return f"Now speaking as {persona.name}."
+
+    def _tool_remember(self, fact: str) -> str:
+        if self.memory_file is None:
+            return "Error: memory isn't set up."
+        fact = " ".join(fact.split())[:300]
+        self.memory_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.memory_file, "a", encoding="utf-8") as handle:
+            handle.write(f"- {fact}\n")
+        return "Remembered."
+
+    def _tool_devices(self) -> str:
+        return self._devices() if self._devices is not None else "Device information isn't available."
+
+
+def _first_sentence(text: str) -> str:
+    sentence = text.split(". ")[0].strip()
+    return sentence if sentence.endswith(".") else sentence + "."
