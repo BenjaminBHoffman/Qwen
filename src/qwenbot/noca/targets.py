@@ -47,6 +47,21 @@ _SIZE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([KMGT]?)(?:i?B)?\s*$", re.IGNORECASE
 _UNIT = {"": 1, "K": 1024, "M": 1024 ** 2, "G": GIB, "T": 1024 ** 4}
 
 
+TOOLCHAIN = ("git build-essential pkg-config ca-certificates curl wget unzip zip jq ripgrep sqlite3 shellcheck "
+             "python3 python3-dev python3-venv python3-pip pipx nodejs npm golang-go rustc cargo "
+             "default-jdk-headless docker.io gh")
+TOOLCHAIN_MARK = "/var/lib/qwen/toolchain-1"  # a new list gets a new number, so every workbench is equipped again
+EQUIP = f"""set -e
+if [ -f {TOOLCHAIN_MARK} ]; then echo already; exit 0; fi
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -q
+apt-get install -y -q --no-install-recommends {TOOLCHAIN}
+usermod -aG docker ubuntu 2>/dev/null || true
+corepack enable 2>/dev/null || true
+mkdir -p "$(dirname {TOOLCHAIN_MARK})" && date -u > {TOOLCHAIN_MARK}
+echo installed"""
+
+
 class TargetError(RuntimeError):
     """A target that can't do what was asked; the message says what to do."""
 
@@ -126,6 +141,18 @@ class Targets:
         if not name:
             raise TargetError("There's no workbench yet; run `qwenbot noca setup`.")
         return name
+
+    # The workbench's coding tools (decision 29) ------------------------------------------------------------------
+    def equipped(self, name: str) -> bool:
+        return self.multipass("exec", name, "--", "test", "-f", TOOLCHAIN_MARK, timeout=60).ok
+
+    def equip(self, name: str) -> str:
+        """Install the coding tools in the workbench, once (Ubuntu's own packages, as root, through Multipass):
+        "installed", or "already there" when this version's marker is present."""
+        done = self.multipass("exec", name, "--", "sudo", "bash", "-c", EQUIP, timeout=2400)
+        if not done.ok:
+            raise TargetError(f"The workbench's coding tools didn't install: {done.last_line()}")
+        return "already there" if "already" in done.out.split() else "installed"
 
     # Ready ------------------------------------------------------------------------------------------------------
     def docker_ready(self) -> None:

@@ -25,7 +25,7 @@ struct OrbView: View {
         .accessibilityElement()
         .accessibilityLabel("Qwen")
         .accessibilityValue(model.orbMode.rawValue)
-        .accessibilityHint("Tap to talk")
+        .accessibilityHint("Click to open or close Qwen's panel; hold and drag to move it")
         .accessibilityAddTraits(.isButton)
     }
 }

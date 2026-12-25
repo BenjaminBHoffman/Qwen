@@ -215,12 +215,16 @@ class Workbench:
         self.operations: dict[str, dict] = {}
         self.seen: list[list[str]] = []
         self.played: list[str] = []  # files afplay was asked to play
+        self.tools_missing: list[str] = []  # coding tools the workbench lacks
 
     def local(self, text: str) -> str:
         """The VM's /tmp paths (Qwen's are all /tmp/qwen-...) in a command or path, as their local folder."""
         return str(self.tmp) if text == "/tmp" else text.replace("/tmp/qwen-", f"{self.tmp}/qwen-")
 
     def execute(self, body: dict) -> dict:
+        if "echo tools-checked" in body["command"]:  # the coding tools: as installed, less any a test takes away
+            output = "".join(f"missing-{tool}\n" for tool in self.tools_missing) + "tools-checked\n"
+            return {"success": True, "output": output, "error": "", "return_code": 0}
         done = self.shell(["bash", "-c", self.local(body["command"])], cwd=self.local(body["working_directory"]))
         return {"success": done.returncode == 0, "output": done.stdout, "error": done.stderr,
                 "return_code": done.returncode}
@@ -275,6 +279,8 @@ class Workbench:
         if command[:1] == ["transfer"]:
             shutil.copy(self.local(command[1].split(":", 1)[1]), command[2])
             return Done(0, "", "")
+        if Path(args[0]).name == "obscura":
+            return Done(0, "Example Domain\nThis domain is for use in documentation examples.", "")
         if Path(args[0]).name == "afplay":
             self.played.append(command[0])
             return Done(0, "", "")

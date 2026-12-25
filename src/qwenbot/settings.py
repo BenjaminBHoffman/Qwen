@@ -133,6 +133,7 @@ class Remote:
 @dataclass
 class Settings:
     name: str = "Qwen"
+    home: str = ""  # the owner's town, for the weather ("Philadelphia, PA"); the brain also remembers it if told
     wake_phrase: str = "Qwen wake up"
     persona: str = "qwen"
     corner: str = "bottom-right"
@@ -271,6 +272,7 @@ def render(s: Settings) -> str:
         "# Qwen's settings. The Mac app and `qwenbot` rewrite this whole file from its template, keeping these\n"
         "# comments but not notes you add yourself.\n"
         f"name: {q(s.name)}                 # what Qwen calls itself\n"
+        f"home: {q(s.home)}                     # your town, for the weather (for example \"Philadelphia, PA\")\n"
         f"wake_phrase: {q(s.wake_phrase)}      # changing it retrains the wake model (`qwenbot wakeword train`)\n"
         f"persona: {q(s.persona)}               # a file in ~/qwen-home/personas, without .yaml\n"
         f"corner: {q(s.corner)}         # where the panel sits: top-left, top-right, bottom-left, bottom-right\n"

@@ -133,6 +133,12 @@ def checks(home: Home, *, runner: Callable[..., Any] = run) -> list[Check]:
         searx = 0
     add("Web search (SearXNG)", searx == 200, f"answered {searx}" if searx else "not reachable",
         "Run `docker start qwen-searxng`.", optional=True)
+    from .agents.lookup import find_obscura
+    obscura = find_obscura()
+    add("Obscura (pages drawn by JavaScript)", bool(obscura), obscura or "not installed",
+        "Run the installer again; Qwen reads ordinary pages without it.", optional=True)
+    add("GitHub's command (publishing projects)", bool(which("gh")), which("gh") or "not installed",
+        "Run `brew install gh`, then `gh auth login`.", optional=True)
     try:
         health = net.request("GET", f"http://127.0.0.1:{settings.port}/api/health", timeout=3).status
     except net.NetError:

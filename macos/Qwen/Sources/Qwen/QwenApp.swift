@@ -72,11 +72,13 @@ final class CornerPanelController: NSObject, NSWindowDelegate {
     private var panel: FloatingPanel?
     private var snapWork: DispatchWorkItem?
     private var placing = false
+    private var dragStart: (mouse: NSPoint, origin: NSPoint)?
 
     init(model: AppModel) {
         self.model = model
         super.init()
         model.onLayoutChange = { [weak self] in self?.place(animated: true) }
+        model.onMove = { [weak self] phase in self?.move(phase) }
     }
 
     var isVisible: Bool { panel?.isVisible ?? false }
@@ -118,10 +120,34 @@ final class CornerPanelController: NSObject, NSWindowDelegate {
         let size = model.expanded ? Self.expanded : Self.compact
         let origin = model.corner.origin(for: size, in: screen.visibleFrame)
         placing = true
+        panel.hasShadow = model.expanded  // closed, it's the orb alone: no window, so no shadow
         panel.setFrame(CGRect(origin: origin, size: size), display: true, animate: animated)
+        panel.invalidateShadow()
         placing = false
         if model.expanded {
             panel.makeKey()
+        }
+    }
+
+    /// The orb held and dragged: the panel follows the pointer (in screen coordinates, so moving the window doesn't
+    /// move what's measured), then settles in the nearest corner when it's let go.
+    func move(_ phase: MovePhase) {
+        guard let panel = panel else { return }
+        switch phase {
+        case .began:
+            snapWork?.cancel()
+            dragStart = (NSEvent.mouseLocation, panel.frame.origin)
+        case .changed:
+            guard let start = dragStart else { return }
+            let mouse = NSEvent.mouseLocation
+            placing = true
+            panel.setFrameOrigin(NSPoint(x: start.origin.x + mouse.x - start.mouse.x,
+                                         y: start.origin.y + mouse.y - start.mouse.y))
+            placing = false
+        case .ended:
+            dragStart = nil
+            guard let screen = panel.screen ?? NSScreen.main else { return }
+            model.setCorner(Corner.nearest(to: panel.frame, in: screen.visibleFrame))  // and placed there
         }
     }
 

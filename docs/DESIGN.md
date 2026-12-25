@@ -193,3 +193,30 @@ containment, and the app is new. Ported modules keep their original comments, in
     stops it only for its name or a short "stop", "wait", or "never mind", and its own voice heard back is ignored.
     Qwen speaks unprompted only for the work it was given: milestones, questions, approvals, and finished projects.
     `voice.needs_name: false` brings back answering everything while awake.
+
+29. **Looking things up, and the tools to build** (agents/lookup.py, noca/targets.py). Found live: asked for the
+    weather or a game's score, the brain said it had no real-time data, because it had no tools for the web. It now
+    has weather (Open-Meteo, keyless), sports_scores (ESPN's public scoreboards), web_search (the local SearXNG, top
+    pages read), and read_page, and says "Let me look that up." while it does; the coder has search_web and
+    read_page for documentation. Only public addresses are read, redirects included, so no page or result can
+    steer Qwen at this Mac, the local network, or Tailscale. The workbench gets a toolchain once (Ubuntu's packages:
+    git, build tools, Python, Node, Go, Rust, Java, Docker, gh, ripgrep, jq, sqlite3), from the installer or before
+    the next project; `qwenbot noca equip` reruns it. Deploying stays on the Mac and behind approval: run_on_mac in
+    the delivered folder, with gh on the Mac for GitHub.
+
+30. **Obscura, for pages drawn by JavaScript** (agents/lookup.py, December 2026). Obscura is an Apache-2.0 headless
+    browser engine in Rust that runs page scripts in V8, with an Apple-silicon build and a one-shot
+    `obscura fetch URL --dump markdown`; it refuses private addresses by default. Qwen uses it only as a fallback:
+    a page whose plain HTML has almost no text is rendered with it. It doesn't replace anything Chrome-like here
+    (Qwen never drove Chrome; NOCA's own browser in the VM is for screen tasks), and its stealth mode, which defeats
+    sites' bot detection, stays off. The installer fetches the latest release into ~/.local/bin; without it, pages
+    are still read plainly.
+
+31. **Memory: files, not Hindsight** (memory_review.py, December 2026). Hindsight (MIT, by Vectorize) keeps memory in
+    PostgreSQL with pgvector, bundles embedding and reranking models (an image of several GB), wants about 2 GB of
+    RAM, and calls an LLM on every retain. For one owner, whose memory fits in the brain's prompt whole every turn,
+    that buys retrieval Qwen doesn't need and costs model time its conversations need. Muse, Meta's agent, does this
+    with Markdown files (MEMORY.md: facts, preferences, commitments) that it consolidates from its logs; Qwen does
+    the same: rules.json and memory.md, shown in the Rules tab, the brain saving lasting facts as they come up, and
+    a daily review while it dozes that notes what the day's turns showed ("(noticed)"). Hindsight is the step to
+    take if the memory outgrows the prompt.

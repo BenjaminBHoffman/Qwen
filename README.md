@@ -42,7 +42,9 @@ memory (it works with less, slowly); about 90 GB free.
   it's done; then it offers to copy the project to `~/Qwen Projects`.
 - **The orb**: a turning sphere of amber light around a swirling core, inside a HUD. It always moves; it ripples with
   your voice, spins fast and lights up while it thinks, swells as it speaks, and turns red-orange when something
-  needs you.
+  needs you. Click it to open or close the panel; hold it, then drag, to move it to another corner.
+- **Looking things up**: ask for the weather, a score ("how are the Eagles doing?"), the news, or anything current;
+  Qwen searches the web, reads pages (Obscura renders ones drawn by JavaScript), and answers from what it found.
 - **The panel**: drag it to any corner; the chevron opens the tabs.
   - **Home**: type to Qwen, approve or decline what's waiting, answer questions, follow projects and models.
   - **Rules**: how Qwen behaves from now on. Say "from now on, never use emoji" (or "always", "I prefer") and Qwen

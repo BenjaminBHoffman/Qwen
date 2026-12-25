@@ -74,9 +74,10 @@ class Orchestrator:
                  review_rounds: int = 3, coder_turns: int = 60, command_timeout: int = 300,
                  search: Callable[[str], str] | None = None,
                  deliver: Callable[[Project], str] | None = None, coder_role: str = "coder",
-                 rules: Callable[[str], list[str]] | None = None) -> None:
+                 rules: Callable[[str], list[str]] | None = None, lookup: Any = None) -> None:
         self.base_client, self.store, self.gate, self.events = client, store, gate, events
         self.rules = rules  # the owner's rules for a scope ("projects", "conversation"); rules.py
+        self.lookup = lookup  # lookup.Lookup, for the coder's web tools
         self.client: Client = client
         self.coder_role = coder_role
         self.max_milestones, self.review_rounds = max_milestones, review_rounds
@@ -173,7 +174,7 @@ class Orchestrator:
         coder = Coder(self.client, lambda kind, text, detail: self.store.log(project.id, idx, "coder", kind, text,
                                                                              detail),
                       turns=self.coder_turns, command_timeout=self.command_timeout,
-                      role=project.coder or self.coder_role, rules=self._rules("projects"))
+                      role=project.coder or self.coder_role, rules=self._rules("projects"), lookup=self.lookup)
         done_before = "\n".join(f"- {m.title}: {m.summary[:200]}" for m in project.milestones
                                 if m.status == "done")
         feedback = f"The owner said: {project.answer}" if project.answer else ""

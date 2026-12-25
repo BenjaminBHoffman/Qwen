@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import Any
 
 from .. import power, settings as settings_module
-from ..agents import research
 from ..agents.brain import Brain
 from ..agents.orchestrator import Orchestrator
 from ..agents.workspace import LiteTransport, Workspace
@@ -38,6 +37,8 @@ from ..noca.cli import Noca
 from ..noca.targets import Targets
 from ..personas import PersonaError, Personas
 from ..plugins.registry import Plugins
+from ..agents.lookup import Lookup
+from ..memory_review import Journal, Review
 from ..rules import Facts, Rules
 from ..voice.neural import NeuralKokoro, NeuralTranscriber, SpeakerEmbedder, SpeechServer
 from ..voice.tts import VoiceDesigner
@@ -92,13 +93,17 @@ class Core:
         self.gate = Gate(self.store, self.events, lambda: self.settings.noca.mac_approval)
         self.rules = Rules(self.home.rules_file)
         self.facts = Facts(self.home.memory_file)
+        self.lookup = Lookup(self.settings.searxng_url)
+        self.journal = Journal(self.home.data / "conversations")
+        self.review = Review(self.journal, self.facts, self.client, self.home.data / "memory-review.json")
         self.noca = noca or Noca()
         self.targets = Targets(lambda: self.settings, self.home.noca_state, noca=self.noca)
         work = self.settings.work
         self.orchestrator = Orchestrator(self.client, self.store, self.gate, self.events,
                                          max_milestones=work.max_milestones, review_rounds=work.review_rounds,
                                          coder_turns=work.coder_turns, command_timeout=work.command_timeout,
-                                         search=self._search, deliver=self._deliver, rules=self.rules.texts)
+                                         search=self._search, deliver=self._deliver, rules=self.rules.texts,
+                                         lookup=self.lookup)
         self.runner = Runner(self.store, self.events, self.orchestrator, self.workspace_for,
                              on_battery=lambda: bool(power.on_battery()),
                              work_on_battery=lambda: self.settings.lifecycle.work_on_battery,
@@ -112,6 +117,7 @@ class Core:
         self.brain = Brain(self.client, store=self.store, runner=self.runner, gate=self.gate,
                            personas=self.personas, settings=lambda: self.settings, persona_changed=self.use_persona,
                            devices=self.devices_text, plugins=self.plugins, rules=self.rules, facts=self.facts,
+                           lookup=self.lookup, journal=self.journal,
                            brain_ready=lambda: self.scheduler.status()["roles"]["brain"]["state"] == "loaded")
         self.speech_server = SpeechServer(self.settings.voice.speech_server_port, self.home.log("speech-server"))
         self.transcriber = self._transcriber() if transcriber == "auto" else transcriber
@@ -263,9 +269,22 @@ class Core:
     def workspace_for(self, project: Project) -> Workspace:
         if self.settings.noca.workbench_vm:  # NOCA's services don't come back by themselves when the VM boots
             self.targets.ready(self.settings.noca.workbench_vm)
+            self._equip(self.settings.noca.workbench_vm, project)
         transport = LiteTransport(self.noca, self.settings.noca.workbench_sandbox)
         return Workspace(transport, f"{self.vm_home(transport)}/qwen/{project.slug}",
                          command_timeout=self.settings.work.command_timeout)
+
+    def _equip(self, vm: str, project: Project) -> None:
+        """The coding tools, before the first project of a workbench that hasn't got them (the installer usually
+        did it); a failure is logged, and the project goes on with what's there."""
+        if self.targets.equipped(vm):
+            return
+        self.events.add("progress", "Setting up the workbench's coding tools first; that takes a few minutes, once.",
+                        target=project.id, speak=False)
+        try:
+            self.targets.equip(vm)
+        except Exception as exc:
+            log.warning("%s", exc)
 
     def mac_workspace_for(self, project: Project) -> Workspace:
         if not project.delivered_to:
@@ -292,14 +311,7 @@ class Core:
         return str(where)
 
     def _search(self, query: str) -> str:
-        try:
-            results = research.search(self.settings.searxng_url, query, limit=5)
-        except research.SearchError as exc:
-            return f"Search isn't available: {exc}"
-        pages = research.read_pages(results[:2], chars=4000)
-        lines = [f"- {r.title} ({r.url}): {r.snippet}" for r in results]
-        lines += [f"\n## {p.title} ({p.url})\n{p.text}" for p in pages]
-        return "\n".join(lines) or "No results."
+        return self.lookup.search(query)  # public pages only (lookup.py)
 
     # What the tabs show -----------------------------------------------------------------------------------------
     def core_plugins(self) -> list[dict[str, Any]]:
@@ -336,11 +348,20 @@ class Core:
             for engine in (self.transcriber, self.speaker):
                 if engine is not None:
                     engine.start()
-        elif state == "asleep":
+        if state in ("dozing", "asleep") and self.runner.current() is None:  # a quiet moment: review the day
+            threading.Thread(target=self._review_memory, name="memory-review", daemon=True).start()
+        if state == "asleep":
             self.brain.forget_conversation()
             for engine in (self.transcriber, self.speaker):
                 if engine is not None:
                     engine.unload()
+
+    def _review_memory(self) -> None:
+        try:
+            if self.review.due():
+                self.review.run()
+        except Exception:
+            log.exception("The daily memory review failed")
 
     def _transcriber(self) -> Any:
         from ..voice import speech

@@ -62,6 +62,14 @@ TOOLS = [
     _tool("list_rules", "The rules the owner has set, each with its id."),
     _tool("remove_rule", "Remove a rule the owner no longer wants: its id, or words from it.", {"rule": S}, ["rule"]),
     _tool("devices", "The devices that can talk to Qwen and the machines it works on."),
+    _tool("web_search", "Search the web for anything current or that you don't know: news, prices, hours, events, "
+                        "facts that change. Returns results and the text of the top pages.", {"query": S}, ["query"]),
+    _tool("read_page", "Read one web page as text: a link from a search result or from the owner.", {"url": S},
+          ["url"]),
+    _tool("weather", "The weather now and for the next three days, for a town or city.", {"place": S}, ["place"]),
+    _tool("sports_scores", "Live, final, and coming games from ESPN's scoreboards: a team (for example Eagles) "
+                           "and/or a league (nfl, nba, mlb, nhl, college football, college basketball, wnba, mls, "
+                           "premier league).", {"team": S, "league": S}),
 ]
 
 
@@ -71,13 +79,13 @@ class Brain:
     def __init__(self, client: Any, *, store: Any, runner: Any, gate: Any, personas: Any,
                  settings: Callable[[], Any], persona_changed: Callable[[str], None] | None = None,
                  devices: Callable[[], str] | None = None, plugins: Any = None, memory_file: Path | None = None,
-                 rules: Rules | None = None, facts: Facts | None = None,
+                 rules: Rules | None = None, facts: Facts | None = None, lookup: Any = None, journal: Any = None,
                  brain_ready: Callable[[], bool] = lambda: True, now: Callable[[], datetime] = datetime.now) -> None:
         self.client, self.store, self.runner, self.gate = client, store, runner, gate
         self.personas, self._settings = personas, settings
         self._persona_changed, self._devices, self.plugins = persona_changed, devices, plugins
         self.memory_file, self._brain_ready, self._now = memory_file, brain_ready, now
-        self.rules = rules
+        self.rules, self.lookup, self.journal = rules, lookup, journal  # journal: memory_review.Journal
         self.facts = facts or (Facts(memory_file) if memory_file is not None else None)
         self._history: list[list[dict[str, Any]]] = []
         self._lock = threading.Lock()
@@ -137,6 +145,9 @@ class Brain:
                 exchange.append(reply.assistant_message())
                 if not reply.tool_calls:
                     break
+                if first is None and any(call.name in LOOKUPS for call in reply.tool_calls):
+                    first = time.monotonic()  # the web takes a few seconds: say so rather than go quiet
+                    yield {"type": "say", "text": "Let me look that up."}
                 for call in reply.tool_calls:
                     exchange.append({"role": "tool", "tool_call_id": call.id, "content": self._run_tool(call)})
         except ModelError as exc:
@@ -155,6 +166,12 @@ class Brain:
         with self._lock:
             self._history.append(exchange)
             del self._history[:-self.exchanges]
+        if self.journal is not None:  # for the daily review of what lasts (memory_review.py)
+            replied = " ".join(str(m.get("content") or "") for m in exchange if m.get("role") == "assistant")
+            try:
+                self.journal.add(said, replied)
+            except OSError as exc:
+                log.warning("The conversation journal couldn't be written: %s", exc)
         timing = {"total_ms": round((time.monotonic() - began) * 1000),
                   "first_words_ms": round((first - began) * 1000) if first else None,
                   "recognized_ms": round(recognized_ms) if recognized_ms else None}
@@ -182,6 +199,9 @@ class Brain:
 
     def _data(self) -> str:
         lines = [f"Now: {self._now():%A, %B %-d, %Y, %-I:%M %p} (the Mac's local time)"]
+        home = str(getattr(self._settings(), "home", "") or "").strip()
+        if home:
+            lines.append(f"The owner's home: {home}")
         projects = self.store.projects(limit=8)
         if projects:
             lines.append("Projects:")
@@ -197,7 +217,7 @@ class Brain:
             lines += [f"- id {item.id}: {item.title}" for item in pending]
         facts = self._facts()
         if facts:
-            lines.append("Things the owner asked you to remember:")
+            lines.append("What you know about the owner (told, or noticed in past conversations):")
             lines += [f"- {fact}" for fact in facts[-30:]]
         return "<data>\n" + "\n".join(lines) + "\n</data>"
 
@@ -300,6 +320,20 @@ class Brain:
             return f"Error: {exc}"
         return "Remembered."
 
+    def _tool_web_search(self, query: str) -> str:
+        return self.lookup.search(query) if self.lookup is not None else "Error: looking things up isn't set up."
+
+    def _tool_read_page(self, url: str) -> str:
+        return self.lookup.read(url) if self.lookup is not None else "Error: looking things up isn't set up."
+
+    def _tool_weather(self, place: str) -> str:
+        return self.lookup.weather(place) if self.lookup is not None else "Error: looking things up isn't set up."
+
+    def _tool_sports_scores(self, team: str = "", league: str = "") -> str:
+        if self.lookup is None:
+            return "Error: looking things up isn't set up."
+        return self.lookup.scores(team, league)
+
     def _tool_add_rule(self, rule: str, applies_to: str = "everything") -> str:
         if self.rules is None:
             return "Error: rules aren't set up."
@@ -328,6 +362,9 @@ class Brain:
 
     def _tool_devices(self) -> str:
         return self._devices() if self._devices is not None else "Device information isn't available."
+
+
+LOOKUPS = frozenset({"web_search", "read_page", "weather", "sports_scores"})
 
 
 class _Opening:

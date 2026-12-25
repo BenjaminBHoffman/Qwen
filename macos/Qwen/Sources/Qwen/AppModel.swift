@@ -5,6 +5,11 @@ import AVFoundation
 import QwenKit
 import SwiftUI
 
+/// Moving the orb: held (began), dragged (changed), and let go (ended).
+enum MovePhase {
+    case began, changed, ended
+}
+
 enum Tab: String, CaseIterable {
     case home = "Home"
     case rules = "Rules"
@@ -43,6 +48,7 @@ final class AppModel: ObservableObject {
     @Published var busy = false
 
     var onLayoutChange: (() -> Void)?
+    var onMove: ((MovePhase) -> Void)?  // the orb held and dragged (OrbButton); the panel controller moves it
     let paths = Paths.current()
     lazy var client = CoreClient(home: paths.home)
     let audio = AudioIO()

@@ -222,7 +222,40 @@ if ! is_done noca-setup; then
   done_step noca-setup
 fi
 
-# 10b. First start of each engine ----------------------------------------------------------------------------------
+# 10a. The workbench's coding tools: once per workbench (the core checks again before each project).
+if is_done noca-setup && ! is_done toolchain-1; then
+  step "Giving the workbench its coding tools: Python, Node, Go, Rust, Java, Docker, gh (once; a few minutes)"
+  "$QWEN" noca equip && done_step toolchain-1 \
+    || note "The coding tools didn't install; Qwen tries again before its next project."
+fi
+
+# 10b. Reading the web: Obscura renders pages drawn by JavaScript (decision 30), and gh publishes projects.
+if [ ! -x "$HOME/.local/bin/obscura" ]; then
+  step "Getting Obscura, a headless browser engine for web pages drawn by JavaScript"
+  scratch="$(mktemp -d)"
+  if curl -fsSL -o "$scratch/obscura.tar.gz" \
+      https://github.com/h4ckf0r0day/obscura/releases/latest/download/obscura-aarch64-macos.tar.gz \
+      && tar -xzf "$scratch/obscura.tar.gz" -C "$scratch"; then
+    mkdir -p "$HOME/.local/bin"
+    for program in obscura obscura-worker; do
+      found="$(find "$scratch" -type f -name "$program" | head -1)"
+      [ -n "$found" ] && install -m 755 "$found" "$HOME/.local/bin/$program"
+    done
+  fi
+  rm -rf "$scratch"
+  if [ -x "$HOME/.local/bin/obscura" ]; then
+    note "Obscura is in ~/.local/bin."
+  else
+    note "Obscura didn't download; Qwen still reads ordinary pages, just not ones drawn by JavaScript."
+  fi
+fi
+if ! command -v gh >/dev/null 2>&1; then
+  step "Getting GitHub's command, for publishing finished projects"
+  brew install gh && note "To let Qwen publish to GitHub (it asks you every time), run \`gh auth login\` once." \
+    || note "gh didn't install; publishing to GitHub can wait."
+fi
+
+# 10c. First start of each engine ----------------------------------------------------------------------------------
 if ! is_done prepare; then
   step "Starting each model and voice once (Splash and speech-swift download their small extras now)"
   "$QWEN" prepare && done_step prepare || note "Some engines didn't start; \`qwenbot doctor\` says which."

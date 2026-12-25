@@ -34,6 +34,22 @@ def tone(seconds: float = 1.0, loud: float = 0.4) -> bytes:
     return buffer.getvalue()
 
 
+class FakeLookup:
+    """The web as the brain sees it: Open-Meteo, ESPN, and SearXNG answering (or not), and Obscura installed."""
+
+    def __init__(self) -> None:
+        self.obscura, self.weather_says = "/Users/b/.local/bin/obscura", "New York: 30°F, clear."
+
+    def weather(self, place):
+        return self.weather_says
+
+    def scores(self, team="", league=""):
+        return "Dallas Cowboys 10, New York Giants 3: Final\n(ESPN's NFL scoreboard)"
+
+    def search(self, query):
+        return "- Forecast (https://weather.example): Sunny."
+
+
 class FakeVoice:
     """The core's speaker: a preview is a tone, or silence (``loud=0``), as speech-server's Kokoro might make."""
 
@@ -52,7 +68,7 @@ class SelfTestTests(TempHome):
         super().setUp()
         settings_module.update(self.home, {"noca.workbench_vm": "vm-1", "noca.mac_target": "local"})
         self.bench = Workbench(self.tmp)
-        self.voice = FakeVoice()
+        self.voice, self.lookup = FakeVoice(), FakeLookup()
         self.core = Core(self.home, client=FakeClient({}), servers={r: FakeServer(r) for r in catalog.ROLES},
                          noca=Noca("noca", runner=lambda *a, **k: Done(1, "", "")), transcriber=None,
                          speaker=self.voice)
@@ -86,7 +102,7 @@ class SelfTestTests(TempHome):
                     "runner": self.bench.multipass, "models_swift": MODELS,
                     "core_url": f"http://127.0.0.1:{self.server.port}",
                     "gateway_url": f"http://127.0.0.1:{self.llama.port}", "sleep": lambda seconds: None,
-                    "clock": itertools.count(0, 1).__next__}
+                    "clock": itertools.count(0, 1).__next__, "lookup": self.lookup}
         return SelfTest(self.home, **{**defaults, **options})
 
     def lines(self, mark: str) -> list[str]:
@@ -97,11 +113,12 @@ class SelfTestTests(TempHome):
         names = [line.split(":")[0][5:] for line in self.lines("ok")]
         self.assertEqual(names, ["Qwen's core", "What the app reads", "Who Qwen answers", "Brain core (Qwen4)",
                                  "Orchestration core (Glimmer)", "Qwen's voice", "This Mac's speakers",
-                                 "Qwen speaking through the app", "Colima (Docker, where NOCA's sandboxes run)",
+                                 "Qwen speaking through the app", "Looking things up (weather, scores, the web)",
+                                 "Pages drawn by JavaScript (Obscura)", "Colima (Docker, where NOCA's sandboxes run)",
                                  "Workbench VM", "NOCA's services on the workbench",
                                  "A command in the workbench, through NOCA",
                                  "Files in the workbench (written, then read back)",
-                                 "Copying from the workbench to the Mac (delivery)",
+                                 "Copying from the workbench to the Mac (delivery)", "The workbench's coding tools",
                                  "A long command (run in the background, then polled)",
                                  "NOCA's router, from the sandbox", "This Mac, as a NOCA target", "The Qwen app"])
         self.assertIn("Everything Qwen uses works.", self.said[-1])
@@ -190,3 +207,20 @@ class SelfTestTests(TempHome):
         self.selftest(quick=True).run()
         self.assertTrue(self.lines("FIX  Qwen speaking through the app: the app didn't say it played it"))
         self.assertTrue(any("wrote nothing to ~/qwen-home/data/logs/app.log" in line for line in self.said))
+
+    def test_missing_coding_tools_are_named_with_the_fix(self):
+        self.bench.tools_missing = ["cargo", "gh"]
+        self.selftest(quick=True).run()
+        self.assertTrue(self.lines("FIX  The workbench's coding tools: missing cargo, gh"))
+        self.assertTrue(any("qwenbot noca equip" in line for line in self.said))
+
+    def test_a_lookup_that_doesnt_answer_is_named(self):
+        self.lookup.weather_says = "Error: Open-Meteo didn't answer; try again in a moment."
+        self.selftest(quick=True).run()
+        self.assertTrue(self.lines("FIX  Looking things up (weather, scores, the web): no answer from weather"))
+
+    def test_without_obscura_it_is_a_note_not_a_fix(self):
+        self.lookup.obscura = ""
+        self.assertEqual(self.selftest(quick=True).run(), 0)
+        self.assertTrue(self.lines("note Pages drawn by JavaScript (Obscura): not installed"))
+

@@ -50,6 +50,7 @@ def main(argv: list[str] | None = None, *, out: Out = print) -> int:
     noca_sub = noca.add_subparsers(dest="noca_command", required=True)
     setup = noca_sub.add_parser("setup", help="Create the workbench VM and sandboxes (safe to run again).")
     setup.add_argument("--tag", default="", help="the NOCA release (the installer passes it)")
+    noca_sub.add_parser("equip", help="Install the workbench's coding tools (once; a few minutes).")
     wake = commands.add_parser("wakeword", help="Train, test, and listen for the wake phrase.")
     wake_sub = wake.add_subparsers(dest="wake_command", required=True)
     train = wake_sub.add_parser("train", help="Make training clips with macOS's voices, then train (a few minutes).")
@@ -226,6 +227,18 @@ def _noca(home: Home, args: argparse.Namespace, out: Out) -> int:
     settings = settings_module.load(home)
     noca = Noca()
     targets = Targets(lambda: settings_module.load(home), home.noca_state, noca=noca)
+    if args.noca_command == "equip":
+        vm = settings.noca.workbench_vm
+        if not vm:
+            out("There's no workbench yet; run `qwenbot noca setup` first.")
+            return 1
+        out("Installing the workbench's coding tools (the first time takes a few minutes)...")
+        try:
+            out(f"The workbench's coding tools: {targets.equip(vm)}.")
+        except Exception as exc:
+            out(str(exc))
+            return 1
+        return 0
     steps = run_setup(home, noca, targets, tag=args.tag, say=out,
                       gateway_url=f"http://127.0.0.1:{settings.models.gateway_port}")
     failed = [step for step in steps if not step.ok]

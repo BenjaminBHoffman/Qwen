@@ -74,6 +74,10 @@ fails, paste its output (and `qwenbot doctor`'s) into the chat.
       thinks or speaks, red-orange when something waits, still under Reduce Motion.
 - [ ] Rules: "From now on, call me Ben" appears in the Rules tab, and the next reply follows it; deleting it there
       stops it.
+- [ ] Closed, the panel is the orb alone; a click opens and closes it with the orb staying put; holding it, then
+      dragging, moves it, and it settles in the nearest corner.
+- [ ] "Qwen, what's the weather?" and "Qwen, what's the Eagles score?" get a "Let me look that up." and live answers.
+- [ ] `qwenbot selftest` shows the coding tools in the workbench and the web lookups answering.
 - [ ] Talking over Qwen stops it (echo cancellation through the speakers; headphones if not).
 - [ ] A notification with Approve and Decline appears when an approval goes unanswered for about 20 seconds.
 

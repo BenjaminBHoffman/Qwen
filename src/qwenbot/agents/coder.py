@@ -50,6 +50,10 @@ TOOLS = [
           {"path": {"type": "string"}, "depth": {"type": "integer"}}, []),
     _tool("search", "Search the project's files for a regular expression (grep -rn).",
           {"pattern": {"type": "string"}, "path": {"type": "string"}}, ["pattern"]),
+    _tool("search_web", "Search the web: documentation, error messages, package versions. Returns results and the "
+                        "text of the top pages.", {"query": {"type": "string"}}, ["query"]),
+    _tool("read_page", "Read one public web page as text (documentation, a changelog, an issue).",
+          {"url": {"type": "string"}}, ["url"]),
     _tool("done", "Finish this milestone: complete=true only after the acceptance command passed.",
           {"summary": {"type": "string"}, "complete": {"type": "boolean"}}, ["summary", "complete"]),
 ]
@@ -82,10 +86,12 @@ class Coder:
     context_chars = 160_000
 
     def __init__(self, client: Client, log_step: Callable[[str, str, str], None], *, turns: int = 60,
-                 command_timeout: int = 300, role: str = "coder", rules: Sequence[str] = ()) -> None:
+                 command_timeout: int = 300, role: str = "coder", rules: Sequence[str] = (),
+                 lookup: Any = None) -> None:
         self.client, self.log_step = client, log_step
         self.turns, self.command_timeout, self.role = turns, command_timeout, role
         self.system = prompts.with_rules(prompts.CODER, list(rules), prompts.PROJECT_RULES)
+        self.lookup = lookup  # lookup.Lookup: the web, from the Mac
 
     def attempt(self, workspace: WorkspaceLike, *, project: str, design: str, milestone: dict[str, Any],
                 feedback: str = "", done_before: str = "", stop: threading.Event | None = None) -> Attempt:
@@ -163,6 +169,13 @@ class Coder:
                     f"grep -rnE --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.venv "
                     f"-e {shlex.quote(str(args['pattern']))} {where} | head -200", timeout=60)
                 return trim(output) or "No matches."
+            if call.name in ("search_web", "read_page"):
+                if self.lookup is None:
+                    return "Error: the web isn't available here."
+                found = (self.lookup.search(str(args["query"])) if call.name == "search_web"
+                         else self.lookup.read(str(args["url"])))
+                self.log_step("web", f"{call.name} {str(args.get('query') or args.get('url'))[:120]}", "")
+                return trim(found)
             return f"Error: there's no tool called {call.name}."
         except KeyError as exc:
             return f"Error: missing argument {exc}."

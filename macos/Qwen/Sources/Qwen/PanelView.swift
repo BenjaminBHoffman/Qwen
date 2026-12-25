@@ -1,5 +1,5 @@
-// The panel: compact, it's the orb alone (tap to talk, the chevron to open); expanded, a HUD: Qwen's name and state,
-// the orb, what was said, and the tabs, on dark glass lit in amber (Theme.swift).
+// The panel: closed, it's the orb alone (click it to open the panel, hold it to move it); open, a HUD: the orb
+// where it was, Qwen's name, state, and words beside it, and the tabs, on dark glass lit in amber (Theme.swift).
 import AppKit
 import QwenKit
 import SwiftUI
@@ -8,100 +8,157 @@ struct PanelView: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
+        if model.expanded {
+            ExpandedPanel(model: model)
+        } else {
+            OrbButton(model: model)
+                .frame(width: 196, height: 196)
+        }
+    }
+}
+
+/// The panel while it's open: the orb stays where it was, in its corner, and the tabs open away from it.
+struct ExpandedPanel: View {
+    @ObservedObject var model: AppModel
+
+    private var atBottom: Bool { model.corner == .bottomLeft || model.corner == .bottomRight }
+
+    var body: some View {
         VStack(spacing: 0) {
-            if model.expanded {
-                PanelHeader(model: model)
+            if !atBottom {
+                OrbRow(model: model)
             }
-            ZStack(alignment: .topTrailing) {
-                OrbView(model: model)
-                    .frame(width: model.expanded ? 168 : 180, height: model.expanded ? 168 : 180)
-                    .contentShape(Circle())
-                    .onTapGesture { model.talk() }
-                if !model.expanded {
-                    ExpandButton(model: model)
-                        .padding(4)
-                }
-            }
-            .frame(maxWidth: .infinity)
-            if model.expanded {
-                Caption(model: model)
-                HUDTabs(model: model)
-                    .padding(.horizontal, 12)
-                    .padding(.top, 10)
-                ScrollView {
-                    Group {
-                        switch model.tab {
-                        case .home: HomeView(model: model)
-                        case .rules: RulesView(model: model)
-                        case .plugins: PluginsView(model: model)
-                        case .devices: DevicesView(model: model)
-                        case .personas: PersonasView(model: model)
-                        }
+            HUDTabs(model: model)
+                .padding(.horizontal, 12)
+                .padding(.top, atBottom ? 14 : 2)
+            ScrollView {
+                Group {
+                    switch model.tab {
+                    case .home: HomeView(model: model)
+                    case .rules: RulesView(model: model)
+                    case .plugins: PluginsView(model: model)
+                    case .devices: DevicesView(model: model)
+                    case .personas: PersonasView(model: model)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .onChange(of: model.tab) { _, tab in model.refresh(tab) }
-                if !model.problem.isEmpty {
-                    ProblemLine(text: model.problem)
-                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .onChange(of: model.tab) { _, tab in model.refresh(tab) }
+            if !model.problem.isEmpty {
+                ProblemLine(text: model.problem)
+            }
+            if atBottom {
+                OrbRow(model: model)
             }
         }
         .buttonStyle(HUDButtonStyle())
         .tint(Theme.amber)
         .foregroundStyle(Theme.ink)
         .environment(\.colorScheme, .dark)
-        .background(Theme.panel.opacity(0.94), in: RoundedRectangle(cornerRadius: model.expanded ? 6 : 98))
-        .overlay(RoundedRectangle(cornerRadius: model.expanded ? 6 : 98).strokeBorder(Theme.line, lineWidth: 1))
-        .overlay {
-            if model.expanded {
-                Brackets(length: 18).stroke(Theme.amber.opacity(0.85), lineWidth: 1.5).padding(3)
+        .background(Theme.panel.opacity(0.94), in: RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.line, lineWidth: 1))
+        .overlay(Brackets(length: 18).stroke(Theme.amber.opacity(0.85), lineWidth: 1.5).padding(3))
+    }
+}
+
+/// The orb on its corner's side, exactly where it sits when the panel is closed, with Qwen's name, state, and words
+/// beside it.
+struct OrbRow: View {
+    @ObservedObject var model: AppModel
+
+    private var atRight: Bool { model.corner == .topRight || model.corner == .bottomRight }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if atRight {
+                StatusColumn(model: model, trailing: true)
+                OrbButton(model: model)
+                    .frame(width: 196, height: 196)
+            } else {
+                OrbButton(model: model)
+                    .frame(width: 196, height: 196)
+                StatusColumn(model: model, trailing: false)
             }
         }
     }
 }
 
-/// The top line while the panel is open: a status light, Qwen's name, its state, and the chevron.
-struct PanelHeader: View {
+struct StatusColumn: View {
     @ObservedObject var model: AppModel
+    let trailing: Bool
 
     var body: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(model.summary == nil ? Theme.dim : Theme.amber)
-                .frame(width: 6, height: 6)
-                .shadow(color: Theme.amber.opacity(0.9), radius: 4)
-            Text("QWEN").font(Theme.mono(12, .bold)).tracking(3).foregroundStyle(Theme.gold)
-            Text(model.orbMode.rawValue).font(Theme.mono(9, .semibold)).tracking(1.5).textCase(.uppercase)
-                .foregroundStyle(Theme.dim)
-            Spacer()
-            ExpandButton(model: model)
+        VStack(alignment: trailing ? .trailing : .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(model.summary == nil ? Theme.dim : Theme.amber)
+                    .frame(width: 6, height: 6)
+                    .shadow(color: Theme.amber.opacity(0.9), radius: 4)
+                Text("QWEN").font(Theme.mono(12, .bold)).tracking(3).foregroundStyle(Theme.gold)
+                Text(model.orbMode.rawValue).font(Theme.mono(9, .semibold)).tracking(1.5).textCase(.uppercase)
+                    .foregroundStyle(Theme.dim)
+            }
+            if !model.heard.isEmpty {
+                Text(model.heard).font(Theme.mono(10)).foregroundStyle(Theme.dim).lineLimit(2)
+            }
+            Text(model.caption.isEmpty ? model.statusLine : model.caption)
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.ink)
+                .multilineTextAlignment(trailing ? .trailing : .leading)
+                .lineLimit(5)
+            Button("Talk") { model.talk() }
+                .controlSize(.small)
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 12)
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, alignment: trailing ? .trailing : .leading)
     }
 }
 
-/// The chevron that opens and closes the tabs.
-struct ExpandButton: View {
+/// The orb as a control: click it to open or close the panel; hold it, then drag, to move it to another corner.
+struct OrbButton: View {
     @ObservedObject var model: AppModel
+    @StateObject private var hold = HoldState()  // not @State: see PersonaForm in PersonasView.swift
 
     var body: some View {
-        Button {
-            withAnimation(.easeInOut(duration: 0.2)) { model.expanded.toggle() }
-        } label: {
-            Image(systemName: model.expanded ? "chevron.down" : "chevron.up")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(Theme.amber)
-                .frame(width: 22, height: 22)
-                .background(Rectangle().fill(Theme.panel.opacity(0.6)))
-                .overlay(Rectangle().strokeBorder(Theme.line, lineWidth: 1))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(model.expanded ? "Close the tabs" : "Open the tabs")
+        OrbView(model: model)
+            .frame(width: 180, height: 180)
+            .background(Circle().fill(Color.black.opacity(0.012)))  // nearly invisible, but it takes the clicks
+            .contentShape(Circle())
+            .gesture(holdToMove.exclusively(before: TapGesture().onEnded { toggle() }))
+            .accessibilityAction { toggle() }
     }
+
+    private func toggle() {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            model.expanded.toggle()
+        }
+    }
+
+    /// Held for a third of a second, the orb lifts: the panel follows the pointer, then settles in the nearest corner.
+    private var holdToMove: some Gesture {
+        LongPressGesture(minimumDuration: 0.35)
+            .sequenced(before: DragGesture(minimumDistance: 0))
+            .onChanged { value in
+                guard case .second(true, _) = value else { return }
+                if !hold.moving {
+                    hold.moving = true
+                    model.onMove?(.began)
+                }
+                model.onMove?(.changed)
+            }
+            .onEnded { _ in
+                guard hold.moving else { return }
+                hold.moving = false
+                model.onMove?(.ended)
+            }
+    }
+}
+
+/// Whether the orb is being moved (an object, not `@State`: see PersonaForm in PersonasView.swift).
+final class HoldState: ObservableObject {
+    var moving = false
 }
 
 /// The tabs, as a row of HUD keys: the open one lit, with an amber line under it.
@@ -139,25 +196,6 @@ struct HUDTab: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(tab.rawValue)
-    }
-}
-
-struct Caption: View {
-    @ObservedObject var model: AppModel
-
-    var body: some View {
-        VStack(spacing: 4) {
-            if !model.heard.isEmpty {
-                Text(model.heard).font(Theme.mono(11)).foregroundStyle(Theme.dim).lineLimit(2)
-            }
-            Text(model.caption.isEmpty ? model.statusLine : model.caption)
-                .font(.system(size: 13))
-                .foregroundStyle(Theme.ink)
-                .multilineTextAlignment(.center)
-                .lineLimit(4)
-        }
-        .padding(.horizontal, 16)
-        .frame(maxWidth: .infinity)
     }
 }
 

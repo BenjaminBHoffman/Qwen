@@ -39,6 +39,7 @@ from . import appcontract
 from . import settings as settings_module
 from .agents.workspace import FINISHED, LiteTransport, Workspace, WorkspaceError, _command_result, _field
 from .home import Home
+from .agents.lookup import Lookup
 from .noca.cli import LiteResponse, Noca, NocaError
 from .noca.targets import GIB, UP, Targets
 from .util import net
@@ -47,6 +48,7 @@ from .util.procs import Done, run, which
 Out = Callable[[str], None]
 SCRATCH, FOLDER = "/tmp", "qwen-selftest"  # in the workbench VM
 SAMPLE = "This is how Qwen sounds."
+TOOLS = ("git", "python3", "node", "npm", "go", "cargo", "java", "docker", "gh", "rg", "jq", "sqlite3")
 APP_LINE = "This is Qwen's self-test, speaking through the app."
 ADDRESSED = {"Qwen, what's on today?": True, "Hey Gwen, are you there?": True, "I told her about the trip.": False,
              "When I got home, it was raining.": False}
@@ -66,9 +68,10 @@ class SelfTest:
     def __init__(self, home: Home, *, out: Out = print, quick: bool = False, noca: Noca | None = None,
                  runner: Callable[..., Done] = run, models_swift: Path | None = None, core_url: str = "",
                  gateway_url: str = "", sleep: Callable[[float], None] = time.sleep,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic, lookup: Any = None) -> None:
         self.home, self.out, self.quick = home, out, quick
         self.settings = settings_module.load(home)
+        self.lookup = lookup or Lookup(self.settings.searxng_url)
         self.noca = noca or Noca(runner=runner)
         self.targets = Targets(lambda: self.settings, home.noca_state, runner=runner, noca=self.noca)
         self._run, self._sleep, self._clock = runner, sleep, clock
@@ -89,6 +92,7 @@ class SelfTest:
                 self.model("orchestrator", "Orchestration core (Glimmer)")
             self.speech()
             self.voice()
+        self.lookups()
         self.workbench()
         self.mac()
         self.app()
@@ -265,6 +269,31 @@ class SelfTest:
                  "the chat.", notes=lines[-8:] or ["The app wrote nothing to ~/qwen-home/data/logs/app.log (an app "
                                                    "built before this update doesn't keep that log)."])
 
+    # The web ------------------------------------------------------------------------------------------------------
+    def lookups(self) -> None:
+        """Weather, scores, and search as the brain asks for them, then a page drawn by JavaScript (Obscura)."""
+        name = "Looking things up (weather, scores, the web)"
+        self.progress(f"{name}: asking Open-Meteo, ESPN, and SearXNG")
+        weather = self.lookup.weather("New York, NY")
+        scores = self.lookup.scores(league="nfl")
+        found = self.lookup.search("weather forecast")
+        broken = [what for what, ok in (("weather (Open-Meteo)", "°" in weather),
+                                        ("scores (ESPN)", "ESPN" in scores or scores.startswith("No nfl games")),
+                                        ("search (SearXNG)", found.startswith("- "))) if not ok]
+        self.add(name, not broken, "Open-Meteo, ESPN, and SearXNG all answered" if not broken else
+                 "no answer from " + ", ".join(broken), fix="Check the Mac is online; for search, run `docker start "
+                 "qwen-searxng`.", notes=[] if not broken else [line[:160] for line in (weather, scores, found)])
+        obscura = getattr(self.lookup, "obscura", "")
+        if not obscura:
+            self.add("Pages drawn by JavaScript (Obscura)", False, "not installed", fix="Run the installer again; "
+                     "ordinary pages are read without it.", optional=True)
+            return
+        done = self._run([obscura, "fetch", "https://example.com", "--dump", "text", "--quiet"], timeout=60)
+        self.add("Pages drawn by JavaScript (Obscura)", done.ok and "Example Domain" in done.out,
+                 "rendered a test page" if done.ok and "Example Domain" in done.out else done.last_line() or
+                 "no page came back", fix="Paste this into the chat; ordinary pages are read without it.",
+                 optional=True)
+
     # The workbench ------------------------------------------------------------------------------------------------
     def workbench(self) -> None:
         colima = self._run([which("colima") or "colima", "status"], timeout=30)
@@ -320,6 +349,7 @@ class SelfTest:
             return
         try:
             self.files(transport, vm)
+            self.tools(transport)
             if not self.quick:
                 self.long_command(transport)
         finally:
@@ -329,6 +359,25 @@ class SelfTest:
                                   timeout=60)
             except FAILURES:
                 pass
+
+    def tools(self, transport: LiteTransport) -> None:
+        """The coding tools the coder relies on (decision 29), looked for as the coder would."""
+        name = "The workbench's coding tools"
+        listing = " ".join(TOOLS)
+        try:
+            response = transport.request("terminal", "POST", "/command/execute", {
+                "command": f"for tool in {listing}; do command -v $tool >/dev/null || echo missing-$tool; done; "
+                           "echo tools-checked", "timeout": 60, "working_directory": SCRATCH}, timeout=90)
+            _, output = _command_result(response)
+        except FAILURES as exc:
+            self.add(name, False, str(exc), fix="Paste this into the chat.")
+            return
+        missing = [word[len("missing-"):] for word in output.split() if word.startswith("missing-")]
+        if "tools-checked" not in output:
+            self.add(name, False, "the check didn't finish", fix="Paste this into the chat.")
+            return
+        self.add(name, not missing, "all there: " + ", ".join(TOOLS) if not missing else
+                 "missing " + ", ".join(missing), fix="Run `qwenbot noca equip`.")
 
     def files(self, transport: LiteTransport, vm: str) -> None:
         folder = f"{SCRATCH}/{FOLDER}"

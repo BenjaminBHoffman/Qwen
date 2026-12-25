@@ -184,6 +184,56 @@ class ReadyTests(unittest.TestCase):
         self.assertIn("[SERVICES] Checking NOCA services", "".join(error.__notes__))
 
 
+class Equipper:
+    """Multipass for equipping: the toolchain's marker is there or not, and installing answers as Ubuntu would."""
+
+    def __init__(self, marked: bool = False, installs: bool = True) -> None:
+        self.marked, self.installs, self.calls = marked, installs, []
+
+    def __call__(self, args, **kwargs):
+        command = list(args[1:])
+        self.calls.append(command)
+        if command[3:5] == ["test", "-f"]:
+            return Done(0 if self.marked else 1, "", "")
+        if command[3:6] == ["sudo", "bash", "-c"]:
+            if not self.installs:
+                return Done(100, "", "E: Unable to locate package gh")
+            said, self.marked = ("already" if self.marked else "installed"), True
+            return Done(0, f"{said}\n", "")
+        return Done(0, "", "")
+
+
+class EquipTests(TempHome):
+    def test_the_workbench_gets_its_coding_tools_once(self):
+        runner = Equipper()
+        targets = targets_for(runner, FakeNoca())
+        self.assertFalse(targets.equipped("vm-1"))
+        self.assertEqual(targets.equip("vm-1"), "installed")
+        self.assertIn("default-jdk-headless docker.io gh", runner.calls[-1][-1])
+        self.assertTrue(targets.equipped("vm-1"))
+        self.assertEqual(targets.equip("vm-1"), "already there")
+
+    def test_a_failed_install_says_why(self):
+        with self.assertRaises(TargetError) as caught:
+            targets_for(Equipper(installs=False), FakeNoca()).equip("vm-1")
+        self.assertIn("Unable to locate package gh", str(caught.exception))
+
+    def test_a_project_announces_the_install_only_when_the_tools_are_missing(self):
+        from fakes import FakeClient, FakeServer
+        from qwenbot.models import catalog
+        from qwenbot.server.core import Core
+        core = Core(self.home, client=FakeClient({}), servers={r: FakeServer(r) for r in catalog.ROLES},
+                    noca=Noca("noca", runner=lambda *a, **k: Done(1, "", "")), transcriber=None, speaker=None)
+        runner = Equipper()
+        core.targets = targets_for(runner, FakeNoca())
+        project = core.store.create_project("Greeter", "Greets people.")
+        core._equip("vm-1", project)
+        core._equip("vm-1", project)
+        said = [event.say for event in core.events.recent(10) if "coding tools" in event.say]
+        self.assertEqual(len(said), 1)
+        self.assertEqual(sum(1 for call in runner.calls if call[3:6] == ["sudo", "bash", "-c"]), 1)
+
+
 class ColimaTests(unittest.TestCase):
     def test_colima_is_started_when_it_isnt_running_and_left_alone_when_it_is(self):
         multipass = FakeMultipass()
