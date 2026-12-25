@@ -41,6 +41,7 @@ from . import settings as settings_module
 from .agents.workspace import FINISHED, LiteTransport, Workspace, WorkspaceError, _command_result, _field
 from .home import Home
 from .agents.lookup import Lookup
+from .voice import lexicon
 from .noca.cli import LiteResponse, Noca, NocaError
 from .noca.targets import GIB, UP, Targets
 from .util import net
@@ -50,6 +51,7 @@ Out = Callable[[str], None]
 SCRATCH, FOLDER = "/tmp", "qwen-selftest"  # in the workbench VM
 SAMPLE = "This is how Qwen sounds."
 HEARD = "Please remind me to call my sister about the trip on Friday morning."
+NAME_LINE = "Hey Qwen, what time is it?"
 TOOLS = ("git", "python3", "node", "npm", "go", "cargo", "java", "docker", "gh", "rg", "jq", "sqlite3")
 APP_LINE = "This is Qwen's self-test, speaking through the app."
 ADDRESSED = {"Qwen, what's on today?": True, "Hey Gwen, are you there?": True, "I told her about the trip.": False,
@@ -70,10 +72,12 @@ class SelfTest:
     def __init__(self, home: Home, *, out: Out = print, quick: bool = False, noca: Noca | None = None,
                  runner: Callable[..., Done] = run, models_swift: Path | None = None, core_url: str = "",
                  gateway_url: str = "", sleep: Callable[[float], None] = time.sleep,
-                 clock: Callable[[], float] = time.monotonic, lookup: Any = None) -> None:
+                 clock: Callable[[], float] = time.monotonic, lookup: Any = None,
+                 speech_cache: Path | None = None) -> None:
         self.home, self.out, self.quick = home, out, quick
         self.settings = settings_module.load(home)
         self.lookup = lookup or Lookup(self.settings.searxng_url)
+        self.speech_cache = speech_cache or lexicon.CACHE  # where speech-swift keeps its models and dictionaries
         self.noca = noca or Noca(runner=runner)
         self.targets = Targets(lambda: self.settings, home.noca_state, runner=runner, noca=self.noca)
         self._run, self._sleep, self._clock = runner, sleep, clock
@@ -230,6 +234,14 @@ class SelfTest:
             return
         seconds, rate, peak = stats
         self.add(name, True, f"{seconds:.1f} s of speech at {rate} Hz, peak {20 * math.log10(peak):.0f} dB")
+        summary = self._core("GET", "/api/summary")
+        try:
+            problem = ((summary.json() or {}).get("voice") or {}).get("problem") if summary is not None else ""
+        except ValueError:
+            problem = ""
+        if problem:  # the persona's voice isn't one speech-server has, so it speaks in the default one
+            self.add("The persona's own voice", False, str(problem), fix="Pick another built-in voice for this "
+                     "persona in the Personas tab.", optional=True)
         self.recognition(slug)
         with tempfile.TemporaryDirectory() as scratch:
             path = Path(scratch) / "qwen-voice.wav"
@@ -263,6 +275,37 @@ class SelfTest:
         self.add(name, right >= 0.85, detail + ("; so words it misses when you talk come from the microphone, the "
                                                 "room, or distance" if right >= 0.85 else ""),
                  fix="The recognizer mishears even clean speech: paste this into the chat.")
+        self.own_name(slug)
+
+    def own_name(self, slug: str) -> None:
+        """How the voice says "Qwen" (its dictionary, voice/lexicon.py), and how recognition hears it said."""
+        found = lexicon.dictionaries(self.speech_cache)
+        taught = [path for path in found if "qwen" in json.loads(path.read_text(encoding="utf-8"))]
+        if not found:
+            self.add("Saying its own name", False, "speech-swift's dictionary isn't downloaded yet, so the voice "
+                     "reads the respelling Kwen", fix="Reopen Qwen once it has spoken: the core adds the name then.",
+                     optional=True)
+        else:
+            self.add("Saying its own name", bool(taught), "in speech-swift's dictionary, as one syllable (kwen)"
+                     if taught else "not in speech-swift's dictionary yet", fix="Quit and reopen Qwen: the core adds "
+                     "it as it starts.")
+        name = "Hearing its own name (said in Qwen's voice)"
+        sample = self._core("GET", f"/api/personas/{quote(slug)}/preview?text={quote(NAME_LINE)}", timeout=180)
+        answer = None if sample is None or sample.status != 200 else self._core(
+            "POST", "/api/transcribe", raw=sample.body, kind="audio/wav", timeout=90)
+        try:
+            heard = str(answer.json().get("text") or "") if answer is not None and answer.status == 200 else ""
+            judged = self._core("POST", "/api/addressed", body={"text": heard}) if heard else None
+            counts = bool(judged is not None and judged.status == 200 and judged.json().get("for_qwen"))
+        except ValueError:
+            heard, counts = "", False
+        if not heard:
+            self.add(name, False, "nothing came back from the recognizer", fix="Run Install.command again.",
+                     optional=True)
+            return
+        self.add(name, counts, f'recognition heard "{heard[:60]}", which ' + ("counts as its name" if counts else
+                 "doesn't count as its name"), fix='Say "Hey Qwen" again right after a miss: Qwen learns how '
+                 "recognition spells it. Or add the spelling to voice.name_sounds_like in qwen.yaml.")
 
     def app_voice(self) -> None:
         """The core sends the app a sentence, as it does every reply; the app's log says whether it played."""

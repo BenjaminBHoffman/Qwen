@@ -66,6 +66,9 @@ final class AudioIO {
     /// Whether to use voice processing (echo cancellation) with the microphone: on, unless the owner turned it off
     /// (`defaults write local.qwen.agent echoCancellation -bool NO`, then reopen Qwen).
     var echoWanted = true
+    /// Whether voice processing's gain control lifts a quiet or distant voice: on, unless the owner turned it off
+    /// (`defaults write local.qwen.agent micBoost -bool NO`, then reopen Qwen).
+    var micBoost = true
     private(set) var hello = (rate: 16_000, format: "s16le", channels: 1)
     private(set) var problem = ""
     var onPlayed: (@MainActor (Int) -> Void)?
@@ -179,7 +182,7 @@ final class AudioIO {
                 try input.setVoiceProcessingEnabled(voiceProcessing)
                 if voiceProcessing {
                     echoCancelled = true
-                    input.isVoiceProcessingAGCEnabled = false
+                    input.isVoiceProcessingAGCEnabled = micBoost  // lifts a quiet or distant voice
                     input.voiceProcessingOtherAudioDuckingConfiguration =
                         AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false,
                                                                             duckingLevel: .min)

@@ -18,6 +18,7 @@ import functools
 import ipaddress
 import json
 import logging
+import re
 import socket
 import urllib.error
 import urllib.request
@@ -60,6 +61,8 @@ STATES = dict(pair.split(" ", 1) for pair in (
     "WV West Virginia,WI Wisconsin,WY Wyoming").split(","))
 
 Fetch = Callable[..., tuple[int, str, bytes]]
+_FRESH = re.compile(r"\b(?:today|tonight|now|latest|live|current(?:ly)?|this (?:morning|afternoon|evening|week)"
+                    r"|score|scores|breaking)\b", re.IGNORECASE)
 
 
 class LookupFailed(Exception):
@@ -137,7 +140,10 @@ class Lookup:
         if not query:
             return "Error: say what to search for."
         try:
-            found = self._search(self.searxng_url, query, limit=results)
+            found: list[research.Result] = []
+            if _FRESH.search(query):  # "the score now", "latest", "today": last day's pages first, then any
+                found = self._search(self.searxng_url, query, limit=results, time_range="day")
+            found = found or self._search(self.searxng_url, query, limit=results)
         except research.SearchError as exc:
             return f"Search isn't available: {exc}"
         if not found:

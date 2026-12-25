@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -120,6 +121,7 @@ class PersonaSpeaker:
     def __init__(self, builtin: KokoroSpeaker, cloner: CloningSpeaker | None = None) -> None:
         self.builtin, self.cloner = builtin, cloner
         self.recording: Path | None = None
+        self._voice_lock = threading.Lock()  # a preview borrows the voice; nothing else may speak meanwhile
         self.transcript = ""
 
     @property
@@ -135,8 +137,10 @@ class PersonaSpeaker:
         """Whether sentences are made in the cloned voice now (or will be once it has loaded)."""
         return self.cloner is not None and self.recording is not None
 
-    def use(self, *, voice: str, recording: Path | None = None, transcript: str = "") -> None:
+    def use(self, *, voice: str, recording: Path | None = None, transcript: str = "", speed: float = 1.0) -> None:
         self.builtin.voice = voice
+        if hasattr(self.builtin, "speed"):
+            self.builtin.speed = speed
         self.recording, self.transcript = (recording, transcript) if self.cloner is not None else (None, "")
         if self.cloning and self.builtin.available:
             self.cloner.start()  # type: ignore[union-attr]
@@ -146,7 +150,8 @@ class PersonaSpeaker:
             audio = self.cloner.wav(text, self.recording, self.transcript)  # type: ignore[union-attr,arg-type]
             if audio is not None:
                 return audio
-        return self.builtin.wav(text)
+        with self._voice_lock:
+            return self.builtin.wav(text)
 
     def preview(self, text: str, *, voice: str, recording: Path | None = None, transcript: str = "",
                 timeout: float = 90) -> bytes | None:
@@ -158,12 +163,13 @@ class PersonaSpeaker:
                 return audio
         if not self.builtin.wait_ready(timeout):
             return None
-        kept = self.builtin.voice
-        try:
-            self.builtin.voice = voice
-            return self.builtin.wav(text)
-        finally:
-            self.builtin.voice = kept
+        with self._voice_lock:  # so a sentence said meanwhile isn't said in the voice being previewed
+            kept = self.builtin.voice
+            try:
+                self.builtin.voice = voice
+                return self.builtin.wav(text)
+            finally:
+                self.builtin.voice = kept
 
     # The lifecycle's engine protocol (core/lifecycle.py's EngineResource), for both voices at once.
     @property

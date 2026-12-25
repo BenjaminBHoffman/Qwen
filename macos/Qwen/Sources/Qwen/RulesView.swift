@@ -37,6 +37,14 @@ struct RulesView: View {
                     Button("Add rule") { add() }
                         .disabled(form.text.trimmingCharacters(in: .whitespaces).count < 3)
                 }
+                if let style = info.style, !style.isEmpty {
+                    SectionTitle("How Qwen talks to you")
+                    ForEach(style, id: \.self) { line in
+                        Text(line).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Button("Back to the persona's own way", role: .destructive) { model.resetStyle() }
+                        .controlSize(.small)
+                }
                 SectionTitle("Things Qwen remembers")
                 if info.facts.isEmpty {
                     Text("Nothing yet. Say \"remember that...\"").font(.callout).foregroundStyle(Theme.dim)

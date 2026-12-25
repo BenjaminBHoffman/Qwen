@@ -4,6 +4,7 @@ terminal controller really runs the commands, in a scratch folder standing in fo
 from __future__ import annotations
 
 import io
+import json
 from types import SimpleNamespace
 import itertools
 import math
@@ -61,6 +62,7 @@ class FakeVoice:
         pass
 
     def preview(self, text, *, voice, recording=None, transcript="", timeout=90):
+        self.last = text
         return tone(1.5, self.loud)
 
 
@@ -70,13 +72,19 @@ class SelfTestTests(TempHome):
         settings_module.update(self.home, {"noca.workbench_vm": "vm-1", "noca.mac_target": "local"})
         self.bench = Workbench(self.tmp)
         self.voice, self.lookup = FakeVoice(), FakeLookup()
+        self.cache = self.home.root / "speech-cache"  # speech-swift's, with Qwen already in its dictionary
+        (self.cache / "kokoro").mkdir(parents=True)
+        words = {"hello": "həlˈO", "world": "wˈɜɹld", "qwen": "kwˈɛn", **{f"word{n}": "wˈɜɹd" for n in range(4000)}}
+        (self.cache / "kokoro" / "us_gold.json").write_text(json.dumps(words), encoding="utf-8")
         self.core = Core(self.home, client=FakeClient({}), servers={r: FakeServer(r) for r in catalog.ROLES},
                          noca=Noca("noca", runner=lambda *a, **k: Done(1, "", "")), transcriber=None,
                          speaker=self.voice)
         self.core.settings.port = 0
         self.core.streams = 1  # the app's audio stream is connected
-        self.core.transcriber = SimpleNamespace(transcribe=lambda body, kind: self.heard)  # hears the voice sample
+        self.core.transcriber = SimpleNamespace(  # hears what the voice was last asked to say
+            transcribe=lambda body, kind: self.name_heard if "Kwen" in getattr(self.voice, "last", "") else self.heard)
         self.heard = "Please remind me to call my sister about the trip on Friday morning."
+        self.name_heard = "Hey Gwen, what time is it?"
         self.app_says: str | None = PLAYED  # what the app logs when the core sends it the self-test's sentence
         announce = self.core.events.add
 
@@ -105,7 +113,7 @@ class SelfTestTests(TempHome):
                     "runner": self.bench.multipass, "models_swift": MODELS,
                     "core_url": f"http://127.0.0.1:{self.server.port}",
                     "gateway_url": f"http://127.0.0.1:{self.llama.port}", "sleep": lambda seconds: None,
-                    "clock": itertools.count(0, 1).__next__, "lookup": self.lookup}
+                    "clock": itertools.count(0, 1).__next__, "lookup": self.lookup, "speech_cache": self.cache}
         return SelfTest(self.home, **{**defaults, **options})
 
     def lines(self, mark: str) -> list[str]:
@@ -116,7 +124,9 @@ class SelfTestTests(TempHome):
         names = [line.split(":")[0][5:] for line in self.lines("ok")]
         self.assertEqual(names, ["Qwen's core", "What the app reads", "Who Qwen answers", "Brain core (Qwen4)",
                                  "Orchestration core (Glimmer)", "Qwen's voice",
-                                 "Speech recognition (Qwen's own voice, through the recognizer)", "This Mac's speakers",
+                                 "Speech recognition (Qwen's own voice, through the recognizer)",
+                                 "Saying its own name", "Hearing its own name (said in Qwen's voice)",
+                                 "This Mac's speakers",
                                  "Qwen speaking through the app", "Looking things up (weather, scores, the web)",
                                  "Pages drawn by JavaScript (Obscura)", "Colima (Docker, where NOCA's sandboxes run)",
                                  "Workbench VM", "NOCA's services on the workbench",
@@ -237,4 +247,10 @@ class SelfTestTests(TempHome):
         self.selftest(quick=True).run()
         self.assertTrue(any("100% of the words right" in line and "come from the microphone" in line
                             for line in self.said))
+
+    def test_a_name_recognition_mishears_is_a_fix_with_the_way_to_teach_it(self):
+        self.name_heard = "Hey Owen, what time is it?"
+        self.selftest(quick=True).run()
+        self.assertTrue(self.lines('FIX  Hearing its own name (said in Qwen\'s voice): recognition heard "Hey Owen'))
+        self.assertTrue(any("learns how recognition spells it" in line for line in self.said))
 

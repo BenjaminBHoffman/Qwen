@@ -93,7 +93,7 @@ class Api:
             ("GET", "/api/rules", self.rules), ("POST", "/api/rules", self.add_rule),
             ("POST", "/api/rules/<rid>/delete", self.remove_rule), ("POST", "/api/memory/forget", self.forget),
             ("POST", "/api/speak", self.speak), ("POST", "/api/addressed", self.addressed),
-            ("POST", "/api/transcribe", self.transcribe),
+            ("POST", "/api/transcribe", self.transcribe), ("POST", "/api/style/reset", self.reset_style),
         ]
 
     # Home -------------------------------------------------------------------------------------------------------
@@ -113,7 +113,8 @@ class Api:
                         for e in core.events.notices()],
             "events": [{"id": e.id, "kind": e.kind, "text": e.show, "at": e.at} for e in core.events.recent(8)],
             "models": core.scheduler.status(),
-            "voice": {"listening": core.transcriber is not None, "speaking": core.speaker is not None},
+            "voice": {"listening": core.transcriber is not None, "speaking": core.speaker is not None,
+                      "problem": str(getattr(getattr(core.speaker, "builtin", None), "voice_problem", "") or "")},
             "capabilities": core.activity.listing(core.plugins.capabilities()),
         }
 
@@ -258,7 +259,8 @@ class Api:
         persona = self.core.personas.get(request.params["slug"])
         clip = persona.clip_path(self.core.home)
         text = request.query.get("text") or f"Hello, I'm {persona.name}."
-        audio = speaker.preview(text[:300], voice=request.query.get("voice") or persona.voice.builtin,
+        audio = speaker.preview(self.core.pronounce(text[:300]), voice=request.query.get("voice") or
+                                persona.voice.builtin,
                                 recording=clip if clip and clip.exists() else None,
                                 transcript=persona.voice.transcript)
         if audio is None:
@@ -362,7 +364,14 @@ class Api:
 
     # Rules and memory -------------------------------------------------------------------------------------------
     def rules(self, request: Request) -> dict[str, Any]:
-        return {"rules": [asdict(rule) for rule in self.core.rules.list()], "facts": self.core.facts.list()}
+        return {"rules": [asdict(rule) for rule in self.core.rules.list()], "facts": self.core.facts.list(),
+                "style": self.core.style.lines()}
+
+    def reset_style(self, request: Request) -> dict[str, Any]:
+        """Back to the persona's own way of talking (the Rules tab's Reset)."""
+        self.core.style.reset()
+        self.core.use_persona(self.core.settings.persona, save=False)
+        return {"style": []}
 
     def add_rule(self, request: Request) -> dict[str, Any]:
         body = request.json()

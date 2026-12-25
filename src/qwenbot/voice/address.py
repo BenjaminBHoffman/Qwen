@@ -15,7 +15,14 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
-SOUNDS_LIKE = ("qwen", "kwen", "gwen", "quinn", "queen", "quen", "kuen", "kwin", "qwin", "quin")
+SOUNDS_LIKE = ("qwen", "kwen", "gwen", "quinn", "queen", "quen", "kuen", "kwin", "qwin", "quin", "wen", "kwenn",
+               "qwenn", "gwyn", "gwynn", "quenn")
+GREETS = ("hey", "hi", "hello", "ok", "okay", "yo")  # openers that come before a name, when a name is meant
+# Never learned as the name (a word recognition heard after "hey"): ordinary words, said to anyone.
+COMMON = frozenset({"you", "there", "what", "when", "then", "now", "how", "wait", "well", "one", "man", "guys",
+                    "dude", "so", "the", "a", "and", "i", "it", "is", "that", "this", "can", "do", "did", "look",
+                    "listen", "come", "go", "stop", "babe", "honey", "mom", "dad", "everyone", "all", "yeah", "yes",
+                    "no", "thanks", "thank", "sorry", "hold", "check", "let", "lets", "let's", "we", "my", "me"})
 OPENERS = ("hey", "hi", "hello", "ok", "okay", "so", "oh", "yo", "um", "uh", "and", "alright", "right", "well",
            "please")
 STOPS = ("stop", "wait", "cancel", "be quiet", "quiet", "shush", "shut up", "hold on", "enough", "pause",
@@ -62,6 +69,19 @@ class Addressing:
                     sentences[index] = sentence[:match.start("name")] + name + sentence[match.end("name"):]
                 break
         return " ".join(sentences)
+
+    @staticmethod
+    def candidate(text: str) -> tuple[str, list[str]] | None:
+        """For a turn that wasn't for Qwen but began like a call ("hey owen, what's the weather"): the word in the
+        name's place and the words after it, so that a repeat with the real name can teach it (stream.py)."""
+        words = _WORDS.findall(text.lower())
+        if len(words) < 2 or words[0] not in GREETS:
+            return None
+        index = 2 if len(words) > 2 and words[1] in GREETS else 1
+        word = words[index] if index < len(words) else ""
+        if not 3 <= len(word) <= 10 or word in COMMON or not word.isalpha():
+            return None
+        return word, words[index + 1:]
 
     @staticmethod
     def is_end(text: str) -> bool:

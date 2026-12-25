@@ -81,6 +81,15 @@ fails, paste its output (and `qwenbot doctor`'s) into the chat.
 - [ ] "Hey Qwen" gets one greeting in Qwen's own words, never a loop; "never mind" ends it; "Qwen, take 5" quiets it,
       and its name wakes it early.
 - [ ] Qwen is on the Desktop with the orb as its icon; double-clicking it starts Qwen, or brings the orb back.
+- [ ] Spoken right: "Qwen", "what's up", "It's 44 degrees", "43 plus 50 is 93" (the text window keeps the digits).
+- [ ] After an update, qwen.yaml lists the new settings (the installer's "Bringing qwen.yaml up to date" step
+      says which), with your values kept; `qwenbot settings sync` does it on demand.
+- [ ] "Qwen" is one syllable; `qwenbot selftest` shows it in speech-swift's dictionary, and how recognition hears
+      it said; "Hey Qwen" from across the room is heard the first time, or after one repeat, which teaches it.
+- [ ] Switching personas changes the voice and the manner at once; `qwenbot selftest` names a persona voice that
+      speech-server doesn't have.
+- [ ] "Qwen, shorter answers" and "Qwen, talk slower" take effect at once and show in the Rules tab, which resets
+      them.
 - [ ] `qwenbot selftest`'s speech recognition check scores 85% or more (if so, misheard words come from the
       microphone or the room, not the recognizer).
 - [ ] `qwenbot selftest` shows the coding tools in the workbench and the web lookups answering.

@@ -188,6 +188,9 @@ class NeuralTranscriber:
                 self._fallback.start()
 
 
+DEFAULT_VOICE = "af_heart"
+
+
 class NeuralKokoro:
     """Kokoro on the Neural Engine, shaped like tts.KokoroSpeaker so PersonaSpeaker can use it unchanged."""
 
@@ -199,6 +202,8 @@ class NeuralKokoro:
         self._make_fallback = fallback
         self._fallback: Any = None
         self.engine = "neural-engine"
+        self._route = "openai"  # /v1/audio/speech, which honours the voice and speed; "speak" on older servers
+        self._missing: set[str] = set()  # voices this server turned out not to have
 
     @property
     def available(self) -> bool:
@@ -225,14 +230,46 @@ class NeuralKokoro:
         if self._fallback is not None:
             self._fallback.unload(timeout)
 
+    @property
+    def voice_problem(self) -> str:
+        """The current voice, when the server turned out not to have it ("" when it has)."""
+        if self.voice not in self._missing:
+            return ""
+        return f"speech-server has no {self.voice} voice; speaking as {DEFAULT_VOICE}"
+
+    def _speech(self, text: str) -> bytes | None:
+        """A WAV from speech-server. Its OpenAI-shaped /v1/audio/speech honours the persona's voice and speed (the
+        older /speak spoke every persona in the server's default voice: decision 35); a server without that route
+        gets /speak, and a voice the server lacks falls back to the default voice, said once."""
+        if self._route == "openai":
+            voice = DEFAULT_VOICE if self.voice in self._missing else self.voice
+            response = self.server.post("/v1/audio/speech", json.dumps(
+                {"model": "tts-1", "input": text, "voice": voice, "response_format": "wav",
+                 "speed": round(float(self.speed), 2)}).encode(), "application/json")
+            if response.status == 200 and response.body[:4] == b"RIFF":
+                return response.body
+            if response.status in (400, 422) and voice != DEFAULT_VOICE:
+                self._missing.add(voice)
+                log.warning("%s (it answered %s).", self.voice_problem, response.status)
+                return self._speech(text)
+            if response.status != 404:
+                log.warning("speech-server couldn't speak (%s); using the GPU voice.", response.status)
+                return None
+            log.info("speech-server has no /v1/audio/speech; using /speak, which may ignore the voice.")
+            self._route = "speak"
+        body = json.dumps({"text": text, "engine": "kokoro", "language": "en", "voice": self.voice}).encode()
+        response = self.server.post("/speak", body, "application/json")
+        if response.status == 200 and response.body[:4] == b"RIFF":
+            return response.body
+        log.warning("speech-server couldn't speak (%s); using the GPU voice.", response.status)
+        return None
+
     def wav(self, text: str) -> bytes | None:
         if self.engine == "neural-engine":
-            body = json.dumps({"text": text, "engine": "kokoro", "language": "en", "voice": self.voice}).encode()
             try:
-                response = self.server.post("/speak", body, "application/json")
-                if response.status == 200 and response.body[:4] == b"RIFF":
-                    return response.body
-                log.warning("speech-server couldn't speak (%s); using the GPU voice.", response.status)
+                audio = self._speech(text)
+                if audio is not None:
+                    return audio
             except net.NetError as exc:
                 log.warning("speech-server didn't answer (%s); using the GPU voice.", exc)
             self._use_fallback()

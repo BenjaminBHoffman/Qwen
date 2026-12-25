@@ -101,9 +101,15 @@ class PageTests(unittest.TestCase):
         self.assertNotIn("--stealth", runs[0])
 
     def test_search_gives_results_then_the_top_pages(self):
-        found = make({"https://news.example": (200, "text/html", HTML)}, search=lambda base, query, limit: [
-            Result("Eagles beat Texans", "https://news.example/a", "A late touchdown."),
-            Result("Box score", "https://other.example/b", "Stats.")]).search("eagles texans score")
+        asked = []
+
+        def search(base, query, limit, time_range=""):
+            asked.append(time_range)
+            return [] if time_range else [Result("Eagles beat Texans", "https://news.example/a", "A late touchdown."),
+                                          Result("Box score", "https://other.example/b", "Stats.")]
+
+        found = make({"https://news.example": (200, "text/html", HTML)}, search=search).search("eagles texans score")
+        self.assertEqual(asked, ["day", ""])  # a live question: the last day's pages first, then any
         self.assertIn("- Eagles beat Texans (https://news.example/a): A late touchdown.", found)
         self.assertIn("## Eagles beat Texans (https://news.example/a)", found)
 

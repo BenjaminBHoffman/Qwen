@@ -66,6 +66,10 @@ TOOLS = [
     _tool("devices", "The devices that can talk to Qwen and the machines it works on."),
     _tool("end_conversation", "The owner is done talking for now: close the conversation, so Qwen waits for its name "
                               "again."),
+    _tool("adjust_style", "The owner wants you to talk differently from now on. dial: length, formality, humor, or "
+                          "pace (speech speed); direction: up (longer, more formal, more humor, quicker) or down.",
+          {"dial": {"type": "string", "enum": ["length", "formality", "humor", "pace"]},
+           "direction": {"type": "string", "enum": ["up", "down"]}}, ["dial", "direction"]),
     _tool("take_a_break", "Go quiet for a while, as the owner asked: no announcements, and only your name wakes you.",
           {"minutes": {"type": "number"}}, ["minutes"]),
     _tool("web_search", "Search the web for anything current or that you don't know: news, prices, hours, events, "
@@ -87,7 +91,8 @@ class Brain:
                  devices: Callable[[], str] | None = None, plugins: Any = None, memory_file: Path | None = None,
                  rules: Rules | None = None, facts: Facts | None = None, lookup: Any = None, journal: Any = None,
                  activity: Any = None, phrases: Any = None, rest: Callable[[float], str] | None = None,
-                 owner: Callable[[], str] = lambda: "",
+                 owner: Callable[[], str] = lambda: "", style: Any = None,
+                 restyle: Callable[[], None] = lambda: None,
                  brain_ready: Callable[[], bool] = lambda: True, now: Callable[[], datetime] = datetime.now) -> None:
         self.client, self.store, self.runner, self.gate = client, store, runner, gate
         self.personas, self._settings = personas, settings
@@ -96,6 +101,7 @@ class Brain:
         self.rules, self.lookup, self.journal = rules, lookup, journal  # journal: memory_review.Journal
         self.activity = activity  # activity.Activity: the orb's strands
         self.phrases, self._rest, self._owner = phrases, rest, owner  # voice/phrases.Phrases; Core.rest; a first name
+        self.style, self._restyle = style, restyle  # style.Style: the learned dials; the core re-applies the voice
         self.facts = facts or (Facts(memory_file) if memory_file is not None else None)
         self._history: list[list[dict[str, Any]]] = []
         self._lock = threading.Lock()
@@ -203,9 +209,13 @@ class Brain:
             name, personality, style = persona.name, persona.personality, persona.reply_style
         except Exception:
             name, personality, style = settings.name, "", "Brief and warm."
+        personality = personality or "Warm, quick, and a little witty."
         system = prompts.BRAIN.format(name=name, personality=personality, style=style)
         if self.rules is not None:  # the owner's own instructions: outside <data>, which is information only
             system = prompts.with_rules(system, self.rules.texts("conversation"))
+        learned = self.style.lines(with_pace=False) if self.style is not None else []
+        if learned:
+            system += "\n\n" + prompts.STYLE + "\n" + "\n".join(f"- {line}" for line in learned)
         with self._lock:
             past = [message for old in self._history for message in old]
         return [{"role": "system", "content": system + "\n\n" + self._data()}, *past, *exchange]
@@ -364,6 +374,21 @@ class Brain:
             return WEB_GUARD
         self._turn.ended = True
         return "The conversation is closed; say at most a few words, or nothing."
+
+    def _tool_adjust_style(self, dial: str, direction: str) -> str:
+        if getattr(self._turn, "read_web", False):
+            return WEB_GUARD
+        if self.style is None:
+            return "Error: style isn't set up."
+        try:
+            value = self.style.adjust(dial, 1 if direction == "up" else -1)
+        except ValueError as exc:
+            return f"Error: {exc}"
+        self._restyle()
+        if value == 0:
+            return f"{dial} is back to your usual. Say so in a few words."
+        from ..style import SAID
+        return f"From now on: {SAID[dial][value]} Say so in a few words."
 
     def _tool_take_a_break(self, minutes: str) -> str:
         if getattr(self._turn, "read_web", False):

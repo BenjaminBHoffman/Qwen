@@ -37,6 +37,13 @@ class Journal:
     def __init__(self, folder: Path, *, clock: Callable[[], float] = time.time) -> None:
         self.folder, self._clock = Path(folder), clock
 
+    def note(self, note: str) -> None:
+        """Something that happened in the conversation (the owner cut a reply short), for the review."""
+        now = self._clock()
+        self.folder.mkdir(parents=True, exist_ok=True)
+        with open(self._day(now), "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"t": now, "said": "", "replied": "", "note": str(note)[:200]}) + "\n")
+
     def add(self, said: str, replied: str) -> None:
         said, replied = " ".join(str(said).split()), " ".join(str(replied).split())
         if not said or not replied:
@@ -75,8 +82,9 @@ class Review:
     """Once a day: what the last day's turns showed that's worth keeping, added to the facts."""
 
     def __init__(self, journal: Journal, facts: Facts, client: Any, state: Path, *,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time, style: Any = None) -> None:
         self.journal, self.facts, self.client, self.state, self._clock = journal, facts, client, Path(state), clock
+        self.style = style  # style.Style: a step a day on a dial, when the turns clearly showed it
 
     def due(self) -> bool:
         last = float(read_json(self.state, {}).get("reviewed") or 0)
@@ -90,7 +98,8 @@ class Review:
         if not turns:
             return []
         known = self.facts.list()
-        talk = "\n".join(f"Owner: {turn['said']}\nQwen: {turn['replied']}" for turn in turns)[-20000:]
+        talk = "\n".join(f"({turn['note']})" if turn.get("note") else f"Owner: {turn['said']}\nQwen: {turn['replied']}"
+                         for turn in turns)[-20000:]
         try:
             reply = self.client.chat("brain", [
                 {"role": "system", "content": prompts.MEMORY_REVIEW},
@@ -109,7 +118,28 @@ class Review:
                 added.append(item)
         if added:
             log.info("The daily memory review noticed %d new thing(s).", len(added))
+        for dial, step in _steps(getattr(reply, "content", "") or "").items():
+            if self.style is not None:
+                self.style.adjust(dial, step)
+                log.info("The daily memory review moved the %s dial %s.", dial, "up" if step > 0 else "down")
         return added
+
+
+def _steps(text: str) -> dict[str, int]:
+    """The "style" steps from the brain's JSON answer: each dial at most one step, up or down."""
+    from .style import DIALS
+    match = re.search(r"\{.*\}", text, re.S)
+    try:
+        found = json.loads(match.group(0)).get("style") if match else None
+    except (ValueError, AttributeError):
+        return {}
+    if not isinstance(found, dict):
+        return {}
+    steps: dict[str, int] = {}
+    for dial, value in found.items():
+        if dial in DIALS and isinstance(value, (int, float)) and value:
+            steps[dial] = 1 if value > 0 else -1
+    return steps
 
 
 def _listing(facts: list[str]) -> str:

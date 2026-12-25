@@ -43,6 +43,7 @@ import json
 import logging
 import math
 import sys
+import re
 import threading
 import time
 from array import array
@@ -130,6 +131,11 @@ def level(frame: bytes) -> float:
     if not samples:
         return 0.0
     return math.sqrt(sum(sample * sample for sample in samples) / len(samples)) / 32768.0
+
+
+# How soft a voice starts a turn (voice.sensitivity): the loudness it must reach over the room's noise, and at least.
+SENSITIVITY = {"low": {"floor": 0.006, "factor": 3.0}, "normal": {"floor": 0.004, "factor": 2.2},
+               "high": {"floor": 0.003, "factor": 1.7}}
 
 
 class TurnDetector:
@@ -238,7 +244,10 @@ class AudioSession:
     def __init__(self, server: Any, socket: WebSocket, *, clock: Callable[[], float] = time.monotonic,
                  detector: TurnDetector | None = None) -> None:
         self.server, self.socket, self.clock = server, socket, clock
-        self.detector = detector or TurnDetector(smart=bool(getattr(server, "smart_turn_ready", False)))
+        level = str(self._voice("sensitivity", "normal"))
+        self.detector = detector or TurnDetector(smart=bool(getattr(server, "smart_turn_ready", False)),
+                                                 **SENSITIVITY.get(level, SENSITIVITY["normal"]))
+        self._missed: tuple[float, str, list[str]] | None = None  # a call that wasn't heard as one (_learn)
         self._turn_pcm = bytearray()
         self.resampler: Resampler | None = None
         self._buffer = bytearray()
@@ -428,6 +437,8 @@ class AudioSession:
         if kind == "ignore":
             self._dismiss(text)
             return
+        if kind in ("named", "wake"):
+            self._learn(text)
         if kind in ("named", "wake", "stop", "end"):  # called by name, or answered in the conversation
             unrest = getattr(self.server, "unrest", None)
             if callable(unrest) and kind != "end":
@@ -440,6 +451,8 @@ class AudioSession:
         if kind == "wake" and self._brain_warm():
             kind = "named"  # the brain greets back in its own words; a quick line only while it loads
         if kind == "stop":
+            if barge:
+                self._noted_interruption()
             self._interrupt()
             self._listen_until = max(self._listen_until, self.clock() + self._follow_up())
             self._set_state(self._idle_state())
@@ -451,6 +464,7 @@ class AudioSession:
             self._set_state(self._idle_state())
             return
         if barge:
+            self._noted_interruption()
             self._interrupt()
         self._start_turn(text, recognized_ms=(self.clock() - began) * 1000, audio=audio,
                          follow_up=kind == "follow_up")
@@ -487,6 +501,27 @@ class AudioSession:
             return "named"
         return "ignore"
 
+    def _learn(self, text: str) -> None:
+        """A call by name just after one that wasn't heard as a call, saying the same thing ("hey owen, what's the
+        weather", then "hey qwen, what's the weather"): the word heard in the name's place is how recognition hears
+        it, so it's learned (Core.learn_name), and the next time is heard the first time."""
+        missed, self._missed = self._missed, None
+        if missed is None or self.clock() - missed[0] > 20:
+            return
+        rest = self._addressing().named(text) or ""
+        said, before = set(re.findall(r"[a-z0-9']+", rest.lower())), set(missed[2])
+        if said or before:
+            if not said or len(said & before) / len(said | before) < 0.5:
+                return
+        learn = getattr(self.server, "learn_name", None)
+        if callable(learn):
+            learn(missed[1])
+
+    def _noted_interruption(self) -> None:
+        interrupted = getattr(self.server, "interrupted", None)
+        if callable(interrupted):
+            interrupted()
+
     def _end_conversation(self) -> None:
         """"Never mind": stop talking, forget a greeting not yet said, and wait for the name again."""
         self._interrupt()
@@ -503,7 +538,11 @@ class AudioSession:
         self._shown = False
         words = text.split()
         if words:
-            log.info("Heard speech that wasn't for Qwen (it began %r); ignored.", words[0].strip(",.!?").lower()[:20])
+            log.info("Heard speech that wasn't for Qwen (it began %r); ignored.",
+                     " ".join(word.strip(",.!?").lower()[:20] for word in words[:2]))
+        candidate = self._addressing().candidate(text) if text else None
+        if candidate is not None:  # kept a few seconds in memory only, never logged in full or stored
+            self._missed = (self.clock(), candidate[0], candidate[1])
         if not self._busy():
             self._set_state(self._idle_state())
 

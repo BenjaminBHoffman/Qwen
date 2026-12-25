@@ -50,7 +50,13 @@ memory (it works with less, slowly); about 90 GB free.
   Qwen searches the web, reads pages (Obscura renders ones drawn by JavaScript), and answers from what it found.
 - **The panel**: drag it to any corner; the chevron opens the tabs.
   - **Home**: type to Qwen, approve or decline what's waiting, answer questions, follow projects and models.
-  - **Rules**: how Qwen behaves from now on. Say "from now on, never use emoji" (or "always", "I prefer") and Qwen
+  - **Personas**: each has its own character, voice, and speaking speed; switching changes all three. Say "shorter
+  answers", "be funnier", or "talk slower" and Qwen keeps adjusting (the Rules tab shows what it has learned, and
+  resets it). Names it says wrong go in `voice.pronounce` in qwen.yaml, as "Word=Respelling" or, exactly, as
+  "Word=/phonemes/" (added to the voice's own dictionary when Qwen starts). If it misses "Hey Qwen", say it again
+  straight away: it learns how recognition heard the name. `voice.sensitivity` (low, normal, high) sets how soft a
+  voice it hears.
+- **Rules**: how Qwen behaves from now on. Say "from now on, never use emoji" (or "always", "I prefer") and Qwen
     keeps the rule and follows it every time; rules for projects reach the orchestrator and coder too. Add or delete
     rules here, and see what Qwen remembers.
   - **Plugins**: Qwen's cores and services, and MCP servers you add (read-only tools work at once; any other tool

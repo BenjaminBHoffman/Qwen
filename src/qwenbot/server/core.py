@@ -43,11 +43,14 @@ from ..activity import Activity, using
 from ..agents.lookup import Lookup
 from ..memory_review import Journal, Review
 from ..rules import Facts, Rules
+from ..style import Style
 from ..voice.neural import NeuralKokoro, NeuralTranscriber, SpeakerEmbedder, SpeechServer
 from ..voice.tts import VoiceDesigner
 from ..voice.turn import SmartTurn
 from ..voice.address import Addressing
 from ..voice.phrases import Phrases
+from ..voice import lexicon
+from ..voice.pronounce import Pronouncer
 from ..voice.voiceid import VoiceID
 from ..work.events import EventFeed
 from ..work.gate import Gate
@@ -78,6 +81,14 @@ class Core:
     def __init__(self, home: Home | None = None, *, client: Any = None, servers: dict[str, Any] | None = None,
                  noca: Noca | None = None, transcriber: Any = "auto", speaker: Any = "auto") -> None:
         self.home = (home or Home()).ensure()
+        if self.home.settings_file.exists():  # a setting added in an update shows up in the file to edit
+            try:
+                synced = settings_module.sync(self.home)
+                if synced.changed:
+                    log.info("Brought qwen.yaml up to date: added %s; removed %s.", ", ".join(synced.added) or "none",
+                             ", ".join(synced.removed) or "none")
+            except settings_module.SettingsError as exc:
+                log.warning("%s", exc)
         self.settings = settings_module.load(self.home)
         if not self.home.settings_file.exists():
             settings_module.save(self.home, self.settings)
@@ -96,14 +107,17 @@ class Core:
         self.announcer = self.events
         self.gate = Gate(self.store, self.events, lambda: self.settings.noca.mac_approval)
         self.rules = Rules(self.home.rules_file)
+        self.style = Style(self.home.config / "style.json")
         self.facts = Facts(self.home.memory_file)
         self.activity = Activity()
         self.phrases = Phrases(self.owner)  # Qwen's own quick lines, varied (voice/phrases.py)
+        self.pronounce = Pronouncer(lambda: self.settings.voice.pronounce)  # text as the voice should say it
         self.resting_until = 0.0  # a break the owner asked for ("take five"): see rest()
         self.lookup = Lookup(self.settings.searxng_url)
         self.lookup.activity = self.activity
         self.journal = Journal(self.home.data / "conversations")
-        self.review = Review(self.journal, self.facts, self.client, self.home.data / "memory-review.json")
+        self.review = Review(self.journal, self.facts, self.client, self.home.data / "memory-review.json",
+                             style=self.style)
         self.noca = noca or Noca()
         self.targets = Targets(lambda: self.settings, self.home.noca_state, noca=self.noca)
         work = self.settings.work
@@ -118,6 +132,8 @@ class Core:
                              power=power.PowerAssertion(), gate=self.gate, mac_workspace_for=self.mac_workspace_for)
         self.runner.activity = self.activity  # Mac commands light the orb's Mac structure
         self.personas = Personas(self.home)
+        for slug, changes in self.personas.sync().items():
+            log.info("Brought the %s persona up to date: %s.", slug, "; ".join(changes))
         self.personas.seed()
         self.plugins = Plugins(self.home.mcp_file, self.home.logs, core_status=self.core_plugins)
         self.devices = Devices(self.home.devices, self.home.pairing)
@@ -127,7 +143,8 @@ class Core:
                            personas=self.personas, settings=lambda: self.settings, persona_changed=self.use_persona,
                            devices=self.devices_text, plugins=self.plugins, rules=self.rules, facts=self.facts,
                            lookup=self.lookup, journal=self.journal, activity=self.activity,
-                           phrases=self.phrases, rest=self.rest, owner=self.owner,
+                           phrases=self.phrases, rest=self.rest, owner=self.owner, style=self.style,
+                           restyle=lambda: self.use_persona(self.settings.persona, save=False),
                            brain_ready=lambda: self.scheduler.status()["roles"]["brain"]["state"] == "loaded")
         self.speech_server = SpeechServer(self.settings.voice.speech_server_port, self.home.log("speech-server"))
         self.transcriber = self._transcriber() if transcriber == "auto" else transcriber
@@ -152,6 +169,7 @@ class Core:
         self.runner.start()
         self.lifecycle.run(self.stop_event)
         run_housekeeping(self.scheduler, self.stop_event)
+        self.teach_voice()  # before speech-server starts: it reads its dictionary once, at start
         for engine in (self.transcriber, self.speaker):
             if engine is not None:
                 engine.start()
@@ -221,6 +239,23 @@ class Core:
                 named = ""
         return " ".join(named.split()[:1])
 
+    def teach_voice(self) -> list[str]:
+        """Qwen's name, and the owner's "Word=/phonemes/" pronunciations, in the voice's own dictionary
+        (voice/lexicon.py); the files that changed."""
+        try:
+            return [str(path) for path in lexicon.teach(lexicon.entries(self.settings.voice.pronounce))]
+        except OSError as exc:
+            log.warning("Couldn't add the pronunciations to the voice's dictionary: %s", exc)
+            return []
+
+    def learn_name(self, heard: str) -> None:
+        """Recognition heard the name as ``heard`` (the stream saw a repeat): from now on that counts as Qwen's name."""
+        spellings = list(self.settings.voice.name_sounds_like)
+        if heard in spellings:
+            return
+        self.settings = settings_module.update(self.home, {"voice.name_sounds_like": [*spellings, heard]})
+        log.info("Learned that speech recognition hears Qwen's name as %r.", heard)
+
     def brain_warm(self) -> bool:
         """Whether the brain can answer at once (loaded), so a greeting can come from it rather than a quick line."""
         return bool(self.brain._brain_ready())
@@ -233,6 +268,13 @@ class Core:
         self.lifecycle.doze()
         log.info("Taking a %g-minute break, as asked.", minutes)
         return f"Resting for {minutes:g} minutes; your name wakes me. Say a few words, at most."
+
+    def interrupted(self) -> None:
+        """The owner cut Qwen off: noted for the daily review, where it suggests shorter answers."""
+        try:
+            self.journal.note("the owner cut this reply short")
+        except OSError:
+            pass
 
     def resting(self) -> bool:
         return time.monotonic() < self.resting_until
@@ -269,7 +311,7 @@ class Core:
         if self.speaker is None:
             return None
         try:
-            audio = self.speaker.wav(sentence)
+            audio = self.speaker.wav(self.pronounce(sentence))  # numbers in words, names said right (decision 35)
         except Exception:
             log.exception("Speaking a sentence failed")
             return None
@@ -302,8 +344,12 @@ class Core:
         if self.speaker is not None:
             clip = persona.clip_path(self.home)
             self.speaker.use(voice=persona.voice.builtin, recording=clip if clip and clip.exists() else None,
-                             transcript=persona.voice.transcript)
+                             transcript=persona.voice.transcript,
+                             speed=max(0.6, min(1.6, persona.voice.speed * self.style.speed())))
+        changed = bool(self._persona_name) and persona.name != self._persona_name
         self._persona_name = persona.name
+        if changed:  # the last few exchanges were in the old persona's manner, and the brain would carry it on
+            self.brain.forget_conversation()
         if save and persona.slug != self.settings.persona:
             self.settings = settings_module.update(self.home, {"persona": persona.slug})
 

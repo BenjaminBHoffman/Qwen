@@ -36,6 +36,9 @@ def main(argv: list[str] | None = None, *, out: Out = print) -> int:
 
     commands.add_parser("serve", help="Run Qwen's core (the Mac app does this for you).")
     commands.add_parser("doctor", help="Check that everything Qwen needs is in place.")
+    settings_parser = commands.add_parser("settings", help="Keep qwen.yaml and the persona files up to date.")
+    settings_parser.add_subparsers(dest="settings_command", required=True).add_parser(
+        "sync", help="Add this version's new settings (with their defaults) and drop old ones, keeping your values.")
     selftest = commands.add_parser("selftest", help="Use each part of Qwen once, end to end, and report (a few "
                                                     "minutes; the Qwen app must be open).")
     selftest.add_argument("--quick", action="store_true", help="skip loading the models and the long command")
@@ -84,7 +87,7 @@ def main(argv: list[str] | None = None, *, out: Out = print) -> int:
     home = Home().ensure()
     try:
         handler = {"serve": _serve, "doctor": _doctor, "selftest": _selftest, "models": _models, "noca": _noca,
-                   "wakeword": _wakeword, "prepare": _prepare,
+                   "wakeword": _wakeword, "prepare": _prepare, "settings": _settings,
                    "import-old": _import_old, "say": _say, "project": _project, "coders": _coders}[args.command]
         return handler(home, args, out)
     except settings_module.SettingsError as exc:
@@ -116,6 +119,24 @@ def _serve(home: Home, args: argparse.Namespace, out: Out) -> int:
     stop.wait()
     server.stop()
     core.stop()
+    return 0
+
+
+def _settings(home: Home, args: argparse.Namespace, out: Out) -> int:
+    """``qwenbot settings sync``: qwen.yaml and the persona files with this version's settings, values kept."""
+    from .personas import Personas
+
+    synced = settings_module.sync(home)
+    if synced.created:
+        out(f"Wrote {home.settings_file} with every setting at its default.")
+    elif synced.changed:
+        changes = [f"added {name}" for name in synced.added] + [f"removed {name}" for name in synced.removed]
+        out(f"Brought qwen.yaml up to date ({'; '.join(changes)}). Your values are kept; the old file is "
+            "qwen.yaml.bak.")
+    else:
+        out("qwen.yaml is up to date.")
+    for slug, changes in Personas(home).sync().items():
+        out(f"Brought the {slug} persona up to date ({'; '.join(changes)}); the old file is {slug}.yaml.bak.")
     return 0
 
 

@@ -182,6 +182,7 @@ public struct TargetInfo: Decodable, Equatable, Identifiable {
 public struct RulesInfo: Decodable, Equatable {
     public var rules: [RuleInfo]
     public var facts: [String]
+    public var style: [String]?  // how Qwen has learned to talk to the owner (style.py)
 }
 
 public struct RuleInfo: Decodable, Equatable, Identifiable {

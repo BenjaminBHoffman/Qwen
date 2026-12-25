@@ -48,9 +48,12 @@ class Page:
     text: str
 
 
-def search(base_url: str, query: str, *, limit: int = 8,
+def search(base_url: str, query: str, *, limit: int = 8, time_range: str = "",
            get: Callable[..., net.HttpResponse] = net.request) -> list[Result]:
+    """``time_range`` (day, week, month, year) asks for recent pages only, where the engines support it."""
     url = f"{base_url.rstrip('/')}/search?q={quote_plus(query)}&format=json"
+    if time_range:
+        url += f"&time_range={quote_plus(time_range)}"
     try:
         response = get("GET", url, timeout=20)
     except net.NetError as exc:

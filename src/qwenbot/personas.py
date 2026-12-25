@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 import shutil
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +53,7 @@ class Voice:
     clip: str = ""
     transcript: str = ""
     rights: str = ""
+    speed: float = 1.0  # how fast this persona speaks, 0.7 to 1.4
 
 
 @dataclass
@@ -169,6 +170,27 @@ class Personas:
         rights = f"A synthetic voice Qwen designed from the description: {description}. Not a real person's voice."
         return self.add_clip(slug, audio, "wav", transcript=DESIGN_PASSAGE, rights=rights[:500])
 
+    def sync(self) -> dict[str, list[str]]:
+        """Each persona file up to date with this version's fields (a new one, like voice.speed, written with its
+        default; an old one dropped), keeping its values; the old file stays as NAME.yaml.bak. Returns the
+        personas that changed, with what changed in each."""
+        changed: dict[str, list[str]] = {}
+        want = _fields(Persona) - {"slug"}
+        for path in sorted(self.folder.glob("*.yaml")) if self.folder.is_dir() else []:
+            try:
+                text = path.read_text(encoding="utf-8")
+                raw = yaml.safe_load(text) or {}
+                persona = _build(path.stem, raw)
+            except (OSError, yaml.YAMLError, PersonaError, AttributeError):
+                continue  # one it can't read stays as it is; the Personas tab says what's wrong with it
+            have = _keys(raw)
+            added, removed = sorted(want - have), sorted(have - want)
+            if added or removed:
+                path.with_name(path.name + ".bak").write_text(text, encoding="utf-8")
+                path.write_text(_dump(persona), encoding="utf-8")
+                changed[persona.slug] = [f"added {name}" for name in added] + [f"removed {name}" for name in removed]
+        return changed
+
     def import_old(self, old_root: Path) -> list[str]:
         folder = Path(old_root).expanduser() / "config" / "personas"
         imported: list[str] = []
@@ -181,7 +203,9 @@ class Personas:
             if (self.folder / f"{slug}.yaml").exists():
                 continue
             voice = raw.get("voice") or {}
-            data = {"name": raw.get("name") or path.stem, "personality": raw.get("role_prompt") or "",
+            character = next((raw.get(key) for key in ("role_prompt", "personality", "system_prompt", "prompt",
+                                                       "description") if raw.get(key)), "")
+            data = {"name": raw.get("name") or path.stem, "personality": character,
                     "reply_style": raw.get("reply_style") or "", "voice": {"builtin": voice.get("builtin") or
                                                                            "af_heart"}}
             try:
@@ -218,8 +242,35 @@ def _build(slug: str, raw: dict[str, Any]) -> Persona:
     clip = str(voice_raw.get("clip") or "")
     if clip and ("/" in clip or clip.startswith(".")):
         raise PersonaError("A clip is a file name next to the persona, not a path.")
-    voice = Voice(builtin, clip, str(voice_raw.get("transcript") or ""), str(voice_raw.get("rights") or ""))
+    try:
+        speed = float(voice_raw.get("speed") or 1.0)
+    except (TypeError, ValueError):
+        raise PersonaError("A voice's speed is a number, like 1.0 (0.7 to 1.4).") from None
+    if not 0.7 <= speed <= 1.4:
+        raise PersonaError("A voice's speed is between 0.7 (slow) and 1.4 (quick).")
+    voice = Voice(builtin, clip, str(voice_raw.get("transcript") or ""), str(voice_raw.get("rights") or ""), speed)
     return Persona(slug_of(slug or name), name, personality, style, voice)
+
+
+def _fields(kind: type, prefix: str = "") -> set[str]:
+    """The dotted field names a persona file holds: its own, and its voice's."""
+    found: set[str] = set()
+    for item in fields(kind):
+        if item.name == "voice":
+            found |= {f"{prefix}voice.{part.name}" for part in fields(Voice)}
+        else:
+            found.add(f"{prefix}{item.name}")
+    return found
+
+
+def _keys(raw: Any, prefix: str = "") -> set[str]:
+    found: set[str] = set()
+    for key, value in (raw.items() if isinstance(raw, dict) else []):
+        if isinstance(value, dict):
+            found |= _keys(value, f"{prefix}{key}.")
+        else:
+            found.add(f"{prefix}{key}")
+    return found
 
 
 def _dump(persona: Persona) -> str:

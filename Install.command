@@ -155,6 +155,11 @@ ln -sf "$VENV/bin/qwenbot" /opt/homebrew/bin/qwenbot
 QWEN="$VENV/bin/qwenbot"
 note "The \`qwenbot\` command is ready."
 
+# 4b. qwen.yaml and the persona files with this version's settings: new ones added with their defaults, old ones
+# dropped, your values kept (the old file stays as .bak). The core does the same each time it starts.
+step "Bringing qwen.yaml up to date"
+"$QWEN" settings sync | sed 's/^/    /' || note "qwen.yaml couldn't be brought up to date; the line above says why."
+
 # 5. The model cores -----------------------------------------------------------------------------------------------
 if ! is_done models; then
   step "Downloading the model cores (about 60 GB; this takes a while)"

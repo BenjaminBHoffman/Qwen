@@ -12,10 +12,10 @@ from collections.abc import Callable
 from datetime import datetime
 
 # {n} is " Ben" ("Hey Ben"), {c} is ", Ben" ("Yes, Ben?"); either is "" when there's no name or by chance.
-GREETINGS = ("Hey{n}, what's up?", "Hi{n}! I'm here.", "Yes{c}?", "Right here{c}.", "Hey{n}, go ahead.",
-             "What can I do for you{c}?", "Hey! What's on your mind?", "I'm all ears{c}.", "Here{c}. What's up?")
-MORNING = ("Morning{n}! What's up?", "Good morning{c}. What can I do?")
-EVENING = ("Evening{n}! What's up?", "Hey{n}, burning the midnight oil?")
+GREETINGS = ("Hey{n}! What do you need?", "Hi{n}! Right here.", "Yes{c}?", "Right here{c}.", "Hey{n}, go ahead.",
+             "What can I do for you{c}?", "Hey! Go ahead.", "All ears{c}.", "Here{c}. What do you need?")
+MORNING = ("Morning{n}! What do you need?", "Good morning{c}. What can I do?")
+EVENING = ("Evening{n}! What can I do?", "Hey{n}, burning the midnight oil?")
 WAKING = ("One sec{c}, just waking up.", "Give me a moment, I was dozing.", "Coming{c}, one second.",
           "Hang on, warming up.")
 LOOKING = ("Let me check.", "One sec, looking it up.", "Let me see.", "Checking now.", "Let me find out.",

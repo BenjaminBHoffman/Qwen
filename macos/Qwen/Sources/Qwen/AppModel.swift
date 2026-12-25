@@ -103,6 +103,7 @@ final class AppModel: ObservableObject {
     /// The speakers at once, so Qwen speaks whether or not the microphone is allowed; the microphone once it is.
     private func startAudio() {
         audio.echoWanted = UserDefaults.standard.object(forKey: "echoCancellation") as? Bool ?? true
+        audio.micBoost = UserDefaults.standard.object(forKey: "micBoost") as? Bool ?? true
         if !audio.echoWanted {
             AppLog.shared.write("audio: echo cancellation is turned off in the app's settings")
         }
@@ -280,6 +281,13 @@ final class AppModel: ObservableObject {
     func removeRule(_ id: String) {
         act {
             _ = try await self.client.post("/api/rules/\(id)/delete", as: Ignored.self)
+            self.rules = try await self.client.get("/api/rules")
+        }
+    }
+
+    func resetStyle() {
+        act {
+            _ = try await self.client.post("/api/style/reset", as: Ignored.self)
             self.rules = try await self.client.get("/api/rules")
         }
     }

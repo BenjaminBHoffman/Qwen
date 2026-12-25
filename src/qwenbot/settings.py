@@ -30,6 +30,9 @@ log = logging.getLogger(__name__)
 CORNERS = ("top-left", "top-right", "bottom-left", "bottom-right")
 
 
+SENSITIVITIES = ("low", "normal", "high")
+
+
 class SettingsError(ValueError):
     """A setting with the wrong kind of value. The message names it and says what's allowed."""
 
@@ -121,6 +124,8 @@ class Voice:
     design_model: str = "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit"
     voice_id_threshold: float = 0.55
     needs_name: bool = True
+    sensitivity: str = "normal"  # how soft a voice starts a turn: low, normal, or high (stream.SENSITIVITY)
+    pronounce: list[str] = field(default_factory=list)  # "Word=Respelling": how the voice should say a name
     name_sounds_like: list[str] = field(default_factory=lambda: list(SOUNDS_LIKE))
 
 
@@ -167,6 +172,8 @@ class Settings:
             raise SettingsError("noca.mac_approval must be each_time or once_per_project.")
         if not 0 < self.voice.wake_threshold < 1:
             raise SettingsError("voice.wake_threshold must be between 0 and 1.")
+        if self.voice.sensitivity not in SENSITIVITIES:
+            raise SettingsError(f"voice.sensitivity must be one of {', '.join(SENSITIVITIES)}.")
         for role in ("brain", "orchestrator", "coder"):
             model: ModelSettings = getattr(self.models, role)
             if role == "coder" and not self.models.separate_coder:
@@ -188,6 +195,58 @@ def load(home: Home) -> Settings:
     if not isinstance(raw, dict):
         raise SettingsError(f"{path} must hold settings as `key: value` lines.")
     return _build(Settings, raw, "").check()
+
+
+@dataclasses.dataclass
+class Synced:
+    """What ``sync`` did to qwen.yaml: written new, settings added (with their defaults), and settings removed."""
+
+    created: bool
+    added: list[str]
+    removed: list[str]
+
+    @property
+    def changed(self) -> bool:
+        return self.created or bool(self.added or self.removed)
+
+
+def sync(home: Home) -> Synced:
+    """qwen.yaml up to date with this version's settings: those it lacks are written with their defaults, those
+    this version no longer has are dropped, and every value it holds is kept (the old file stays as qwen.yaml.bak).
+    A file that isn't valid YAML is left alone (``load`` says what's wrong). Run by the installer and as the core
+    starts, so a setting added in an update shows up in the file to be edited."""
+    path = home.settings_file
+    if not path.exists():
+        save(home, Settings().check())
+        return Synced(True, [], [])
+    text = path.read_text(encoding="utf-8")
+    try:
+        raw = yaml.safe_load(text) or {}
+    except yaml.YAMLError as exc:
+        raise SettingsError(f"{path} isn't valid YAML ({exc}), so it wasn't brought up to date.") from None
+    have, want = _paths(raw, Settings), _paths(None, Settings)
+    added, removed = sorted(want - have), sorted(have - want)
+    if not added and not removed:
+        return Synced(False, [], [])
+    settings = load(home)
+    write_atomic(path.with_name(path.name + ".bak"), text)
+    save(home, settings)
+    return Synced(False, added, removed)
+
+
+def _paths(raw: Any, kind: type, prefix: str = "") -> set[str]:
+    """The dotted names in ``raw`` (a parsed file), or every setting of ``kind`` when ``raw`` is None."""
+    hints = get_type_hints(kind)
+    found: set[str] = set()
+    keys = hints if raw is None else (raw if isinstance(raw, dict) else {})
+    for key in keys:
+        name, wanted = f"{prefix}{key}", hints.get(key)
+        value = None if raw is None else raw[key]
+        if wanted is not None and dataclasses.is_dataclass(wanted) and (raw is None or isinstance(value, dict)):
+            found |= _paths(value, wanted, f"{name}.")
+        else:
+            found.add(name)
+    return found
 
 
 def save(home: Home, settings: Settings) -> None:
@@ -318,10 +377,13 @@ def render(s: Settings) -> str:
         f"  smart_turn: {str(s.voice.smart_turn).lower()}          # Smart Turn decides when you've finished\n"
         f"  design_model: {q(s.voice.design_model)}\n"
         f"  voice_id_threshold: {s.voice.voice_id_threshold:g}   # how close a voice must be to your voiceprint\n"
+        f"  sensitivity: {q(s.voice.sensitivity)}     # how soft a voice Qwen hears: low, normal, or high\n"
         f"  needs_name: {str(s.voice.needs_name).lower()}          # answer only to \"Qwen, ...\", in a conversation, "
         "or with its own updates\n"
         f"  name_sounds_like: [{', '.join(q(name) for name in s.voice.name_sounds_like)}]"
         "   # how speech recognition spells the name\n"
+        f"  pronounce: [{', '.join(q(entry) for entry in s.voice.pronounce)}]"
+        "   # names said your way: \"Word=Respelling\", or exactly, \"Word=/phonemes/\"\n"
         "remote:\n"
         f"  enabled: {str(s.remote.enabled).lower()}             # phones and PCs over Tailscale Serve\n"
         f"  allowed_logins: {logins}\n"

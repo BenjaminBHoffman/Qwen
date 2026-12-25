@@ -254,3 +254,48 @@ containment, and the app is new. Ported modules keep their original comments, in
     PATH`); build.sh makes AppIcon.icns from it with sips and iconutil before signing. The installer links the app
     onto the Desktop; opening it while Qwen runs brings the orb back. Finder shows every icon as a still image, so the
     launcher can't move; the orb comes alive once Qwen is open.
+
+35. **What the voice is given, and which voice** (voice/pronounce.py, voice/neural.py, server/core.py). Found live
+    (December 2026), the text window right and the voice wrong: speech-swift's English Kokoro front-end has no
+    number rules (every number came out as "ex"), splits contractions its dictionary lacks ("what-s up"), and
+    guessed at "Qwen". Each sentence is now normalized just before speech, and only the spoken copy: numbers,
+    money, percentages, temperatures, times, dates, ordinals, years, scores, and arithmetic in words (spaced, since
+    the dictionary has "forty" and "four" but not "forty-four"); units, symbols, and abbreviations spoken; links as
+    "a link"; contractions as a same-sounding dictionary word or the full words; and pronunciations, Qwen's own
+    ("Kwen") and the owner's (`voice.pronounce`). Personas kept one voice because the core used speech-server's
+    `/speak`, which ignored the voice; it now uses the documented `/v1/audio/speech`, with the persona's voice and
+    speed (`/speak` remains for servers without it), a voice the server lacks falls back to the default and is named
+    in the self-test, and switching personas clears the last few exchanges, which would otherwise carry the old
+    persona's manner on. The persona's character now leads the brain's prompt, with the general way of talking
+    after it, deferring to it. Also: searches for live things ask for the last day's pages first, and a persona's
+    voice preview no longer lends its voice to a sentence spoken at the same moment.
+
+36. **Learning how the owner likes to be talked to** (style.py). Four dials, from -2 to +2 around the persona's own
+    way: length, formality, humor, and pace. The owner moves them in any words (adjust_style); the daily review moves
+    one a step when the day clearly showed it, and sees where the owner cut Qwen short; the brain reads them every
+    turn, the pace sets the voice's speed, and the Rules tab shows and resets them. The brain also mirrors the
+    owner's own words for things. Behind it (research, December 2026): lexical alignment with the user improves
+    satisfaction; a compact per-user steering state learned from feedback was preferred to none; and adaptation is
+    accepted best as gradual learning the user can see and undo.
+
+37. **Hearing "Hey Qwen" the first time, and saying "Qwen" right** (voice/lexicon.py, voice/address.py,
+    voice/stream.py, Audio.swift). Found live (December 2026): "Hey Qwen" often took several tries, and the voice
+    said "Q-wen". Saying: speech-swift's English Kokoro looks a word up in its dictionary first and only then asks a
+    neural guesser, which reads spelling the English way, so every respelling stayed a guess; its server loads the
+    dictionary from its model cache as it starts, so the core adds Qwen's name there (kwˈɛn, one syllable) before
+    starting it, along with the owner's "Word=/phonemes/" pronunciations, touching only English pronunciation
+    dictionaries and only those entries. Hearing: a turn starts at a lower bar (2.2 times the room's noise, from 3,
+    and a lower floor; `voice.sensitivity` low, normal, or high), voice processing's gain control lifts a quiet or
+    distant voice (`defaults write local.qwen.agent micBoost -bool NO` turns it off), more of recognition's
+    spellings of the name count, a turn that wasn't for Qwen logs its first two words (where a misheard name shows),
+    and a repeat teaches: "hey owen, what's the weather" left unanswered, then "hey qwen, what's the weather" within
+    20 seconds, and "owen" joins `voice.name_sounds_like`, unless it's an ordinary word. The self-test says the name
+    in Qwen's voice, has it recognized, and shows how it was spelled and whether that counts.
+
+38. **qwen.yaml keeps up with each version** (settings.py `sync`, personas.py `sync`). Found live (December 2026):
+    `voice.sensitivity` was nowhere in the owner's qwen.yaml, because the file was written only when a setting
+    changed, so settings added by an update never appeared in it (they still took their defaults). The installer
+    now runs `qwenbot settings sync`, and the core does the same as it starts: settings the file lacks are added
+    with their defaults, settings this version no longer has are dropped, every value in the file is kept, and the
+    old file stays as qwen.yaml.bak; a file that isn't valid YAML is left alone. Persona files get the same (a new
+    voice.speed, for one). A test checks that the file written lists every setting there is.
