@@ -373,9 +373,10 @@ class CoreLink:
         except (net.NetError, ValueError):
             return False
 
-    def act(self, action: str, *, listen: bool = False) -> dict[str, Any] | None:
+    def act(self, action: str, *, listen: bool = False, source: str = "") -> dict[str, Any] | None:
+        body: dict[str, Any] = {"listen": listen, **({"source": source} if source else {})}
         try:
-            response = net.post_json(self._url(f"/api/{action}"), {"listen": listen}, timeout=5,
+            response = net.post_json(self._url(f"/api/{action}"), body, timeout=5,
                                      headers={"X-Qwen-Token": self.home.token()})
         except net.NetError:
             return None

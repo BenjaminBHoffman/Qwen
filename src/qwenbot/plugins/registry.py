@@ -103,6 +103,10 @@ class Plugins:
         self._load_tools(self._entry(name))
 
     # The brain ----------------------------------------------------------------------------------------------------
+    def capabilities(self) -> list[tuple[str, str]]:
+        """Each enabled MCP server, as a capability the orb draws: (id, name)."""
+        return [(f"plugin:{_safe(entry.name)}", entry.name) for entry in self._load() if entry.enabled]
+
     def tools_for_brain(self) -> list[dict[str, Any]]:
         offered = []
         for entry in self.entries:

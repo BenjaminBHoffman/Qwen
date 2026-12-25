@@ -31,6 +31,7 @@ from ..models.client import ModelError, Reply, extract_json
 from ..work.events import EventFeed
 from ..work.gate import Gate, Stopped
 from ..work.store import Milestone, Project, Store
+from ..activity import using
 from . import prompts
 from .coder import Coder
 from .workspace import trim
@@ -74,10 +75,11 @@ class Orchestrator:
                  review_rounds: int = 3, coder_turns: int = 60, command_timeout: int = 300,
                  search: Callable[[str], str] | None = None,
                  deliver: Callable[[Project], str] | None = None, coder_role: str = "coder",
-                 rules: Callable[[str], list[str]] | None = None, lookup: Any = None) -> None:
+                 rules: Callable[[str], list[str]] | None = None, lookup: Any = None, activity: Any = None) -> None:
         self.base_client, self.store, self.gate, self.events = client, store, gate, events
         self.rules = rules  # the owner's rules for a scope ("projects", "conversation"); rules.py
         self.lookup = lookup  # lookup.Lookup, for the coder's web tools
+        self.activity = activity  # activity.Activity: what the orb shows in use
         self.client: Client = client
         self.coder_role = coder_role
         self.max_milestones, self.review_rounds = max_milestones, review_rounds
@@ -186,10 +188,11 @@ class Orchestrator:
             if stop.is_set():
                 raise Stopped("Stopped.")
             self.store.update_milestone(project.id, idx, attempts=attempt + 1)
-            result = coder.attempt(workspace, project=project.title, design=project.design,
-                                   milestone={"title": milestone.title, "goal": milestone.goal,
-                                              "acceptance": milestone.acceptance},
-                                   feedback=feedback, done_before=done_before, stop=stop)
+            with using(self.activity, "coding"):
+                result = coder.attempt(workspace, project=project.title, design=project.design,
+                                       milestone={"title": milestone.title, "goal": milestone.goal,
+                                                  "acceptance": milestone.acceptance},
+                                       feedback=feedback, done_before=done_before, stop=stop)
             code, output = workspace.run(command, timeout=self.command_timeout) if command else (1, "No command.")
             self.store.log(project.id, idx, "orchestrator", "check", f"acceptance: exit {code}", trim(output))
             verdict = self._review(project, milestone, result.summary, result.complete, code, output,
@@ -297,7 +300,8 @@ class Orchestrator:
 
     def _chat(self, messages: list[dict[str, Any]], stop: threading.Event, *, purpose: str,
               tools: list[dict[str, Any]] | None = None) -> Reply:
-        return self.client.chat("orchestrator", messages, tools=tools, purpose=purpose, stop=stop)
+        with using(self.activity, "orchestration"):
+            return self.client.chat("orchestrator", messages, tools=tools, purpose=purpose, stop=stop)
 
     def _say(self, project: Project, text: str, *, speak: bool = True) -> None:
         self.events.add("progress", text, target=project.id, speak=speak)

@@ -70,13 +70,19 @@ fails, paste its output (and `qwenbot doctor`'s) into the chat.
 - [ ] The microphone prompt names Qwen; after allowing it, tapping the orb says "I'm listening." and listens.
 - [ ] Qwen is heard through the speakers, with the microphone allowed or not (`qwenbot selftest` plays a sample
       without the app, then has the app speak; `~/qwen-home/data/logs/app.log` shows what the app's audio did).
-- [ ] The orb: a turning sphere of amber light with a swirling core, always moving, brighter and faster while Qwen
-      thinks or speaks, red-orange when something waits, still under Reduce Motion.
+- [ ] The orb: a living core with a structure orbiting for each capability (five, plus one per plugin); strands
+      reach web search during a lookup, and orchestration and coding during a project; pointing at a structure
+      names it; no corner brackets; still under Reduce Motion.
 - [ ] Rules: "From now on, call me Ben" appears in the Rules tab, and the next reply follows it; deleting it there
       stops it.
 - [ ] Closed, the panel is the orb alone; a click opens and closes it with the orb staying put; holding it, then
       dragging, moves it, and it settles in the nearest corner.
-- [ ] "Qwen, what's the weather?" and "Qwen, what's the Eagles score?" get a "Let me look that up." and live answers.
+- [ ] "Qwen, what's the weather?" and "Qwen, what's the Eagles score?" get a quick "one sec" and live answers.
+- [ ] "Hey Qwen" gets one greeting in Qwen's own words, never a loop; "never mind" ends it; "Qwen, take 5" quiets it,
+      and its name wakes it early.
+- [ ] Qwen is on the Desktop with the orb as its icon; double-clicking it starts Qwen, or brings the orb back.
+- [ ] `qwenbot selftest`'s speech recognition check scores 85% or more (if so, misheard words come from the
+      microphone or the room, not the recognizer).
 - [ ] `qwenbot selftest` shows the coding tools in the workbench and the web lookups answering.
 - [ ] Talking over Qwen stops it (echo cancellation through the speakers; headphones if not).
 - [ ] A notification with Approve and Decline appears when an approval goes unanswered for about 20 seconds.

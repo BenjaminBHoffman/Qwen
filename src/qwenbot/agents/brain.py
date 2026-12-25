@@ -16,6 +16,7 @@ Guarantees:
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from ..models.client import ModelError
+from ..activity import using
 from ..rules import Facts, RuleError, Rules
 from ..voice.converse import Sentences
 from . import prompts
@@ -62,6 +64,10 @@ TOOLS = [
     _tool("list_rules", "The rules the owner has set, each with its id."),
     _tool("remove_rule", "Remove a rule the owner no longer wants: its id, or words from it.", {"rule": S}, ["rule"]),
     _tool("devices", "The devices that can talk to Qwen and the machines it works on."),
+    _tool("end_conversation", "The owner is done talking for now: close the conversation, so Qwen waits for its name "
+                              "again."),
+    _tool("take_a_break", "Go quiet for a while, as the owner asked: no announcements, and only your name wakes you.",
+          {"minutes": {"type": "number"}}, ["minutes"]),
     _tool("web_search", "Search the web for anything current or that you don't know: news, prices, hours, events, "
                         "facts that change. Returns results and the text of the top pages.", {"query": S}, ["query"]),
     _tool("read_page", "Read one web page as text: a link from a search result or from the owner.", {"url": S},
@@ -80,12 +86,16 @@ class Brain:
                  settings: Callable[[], Any], persona_changed: Callable[[str], None] | None = None,
                  devices: Callable[[], str] | None = None, plugins: Any = None, memory_file: Path | None = None,
                  rules: Rules | None = None, facts: Facts | None = None, lookup: Any = None, journal: Any = None,
+                 activity: Any = None, phrases: Any = None, rest: Callable[[float], str] | None = None,
+                 owner: Callable[[], str] = lambda: "",
                  brain_ready: Callable[[], bool] = lambda: True, now: Callable[[], datetime] = datetime.now) -> None:
         self.client, self.store, self.runner, self.gate = client, store, runner, gate
         self.personas, self._settings = personas, settings
         self._persona_changed, self._devices, self.plugins = persona_changed, devices, plugins
         self.memory_file, self._brain_ready, self._now = memory_file, brain_ready, now
         self.rules, self.lookup, self.journal = rules, lookup, journal  # journal: memory_review.Journal
+        self.activity = activity  # activity.Activity: the orb's strands
+        self.phrases, self._rest, self._owner = phrases, rest, owner  # voice/phrases.Phrases; Core.rest; a first name
         self.facts = facts or (Facts(memory_file) if memory_file is not None else None)
         self._history: list[list[dict[str, Any]]] = []
         self._lock = threading.Lock()
@@ -103,10 +113,11 @@ class Brain:
         """One turn. ``follow_up``: heard while the conversation was open, without Qwen's name; the brain answers
         <silent> when it wasn't for Qwen, and then nothing is said and the turn isn't kept (decision 28)."""
         self._turn.spoken, self._turn.audio = spoken and device is None, audio
+        self._turn.ended = self._turn.read_web = False  # set by end_conversation, take_a_break, and the lookups
         began = time.monotonic()
         first: float | None = None
         if not follow_up and not self._brain_ready():
-            yield {"type": "say", "text": "One moment, I'm waking up."}
+            yield {"type": "say", "text": self._line("waking", "One moment, I'm waking up.")}
         said = text.strip()[:4000]
         user = {"role": "user", "content": f"{prompts.FOLLOW_UP} {said}" if follow_up else said}
         exchange: list[dict[str, Any]] = [user]
@@ -124,20 +135,20 @@ class Brain:
                         piece, silent = opening.feed(piece)
                         if silent:
                             break
-                        for sentence in cut.feed(piece):
+                        for sentence in _speakable(cut.feed(piece)):
                             first = first or time.monotonic()
                             yield {"type": "say", "text": sentence}
                     elif kind == "reply":
                         reply = piece
                 if not silent:
                     held, silent = opening.end()
-                    for sentence in [] if silent else cut.feed(held):
+                    for sentence in [] if silent else _speakable(cut.feed(held)):
                         first = first or time.monotonic()
                         yield {"type": "say", "text": sentence}
                 if silent:
                     getattr(stream, "close", lambda: None)()
                     break
-                for sentence in cut.flush():
+                for sentence in _speakable(cut.flush()):
                     first = first or time.monotonic()
                     yield {"type": "say", "text": sentence}
                 if reply is None or (cancel is not None and cancel.is_set()):
@@ -147,7 +158,7 @@ class Brain:
                     break
                 if first is None and any(call.name in LOOKUPS for call in reply.tool_calls):
                     first = time.monotonic()  # the web takes a few seconds: say so rather than go quiet
-                    yield {"type": "say", "text": "Let me look that up."}
+                    yield {"type": "say", "text": self._line("looking", "Let me look that up.")}
                 for call in reply.tool_calls:
                     exchange.append({"role": "tool", "tool_call_id": call.id, "content": self._run_tool(call)})
         except ModelError as exc:
@@ -161,7 +172,8 @@ class Brain:
             log.info("Heard during the conversation, but it wasn't for Qwen; it stayed quiet.")
             yield {"type": "silent"}
             yield {"type": "done", "timing": {"total_ms": round((time.monotonic() - began) * 1000),
-                                              "first_words_ms": None, "recognized_ms": None}, "follow_up": spoken}
+                                              "first_words_ms": None, "recognized_ms": None}, "follow_up": spoken,
+                   "ended": False}
             return
         with self._lock:
             self._history.append(exchange)
@@ -176,7 +188,8 @@ class Brain:
                   "first_words_ms": round((first - began) * 1000) if first else None,
                   "recognized_ms": round(recognized_ms) if recognized_ms else None}
         log.info("Turn: first words after %s ms, %s ms in all.", timing["first_words_ms"], timing["total_ms"])
-        yield {"type": "done", "timing": timing, "follow_up": spoken}
+        ended = bool(getattr(self._turn, "ended", False))
+        yield {"type": "done", "timing": timing, "follow_up": spoken, "ended": ended}
 
     def reply(self, text: str, **options: Any) -> str:
         """The whole reply as text (typed requests, the phone's page)."""
@@ -199,6 +212,9 @@ class Brain:
 
     def _data(self) -> str:
         lines = [f"Now: {self._now():%A, %B %-d, %Y, %-I:%M %p} (the Mac's local time)"]
+        owner = " ".join(str(self._owner() or "").split()[:1])
+        if owner:
+            lines.append(f"The owner's name: {owner}")
         home = str(getattr(self._settings(), "home", "") or "").strip()
         if home:
             lines.append(f"The owner's home: {home}")
@@ -229,13 +245,15 @@ class Brain:
         if call.error:
             return f"Error: {call.error}"
         args = call.arguments
+        capability = _capability(call.name)
         try:
-            handler = getattr(self, f"_tool_{call.name}", None)
-            if handler is not None:
-                return str(handler(**{k: str(v) for k, v in args.items()}))
-            if self.plugins is not None and self.plugins.has(call.name):
-                return f"<data>\n{self.plugins.call(call.name, args)}\n</data>"
-            return f"Error: there's no tool called {call.name}."
+            with using(self.activity if capability else None, capability):
+                handler = getattr(self, f"_tool_{call.name}", None)
+                if handler is not None:
+                    return str(handler(**{k: str(v) for k, v in args.items()}))
+                if self.plugins is not None and self.plugins.has(call.name):
+                    return f"<data>\n{self.plugins.call(call.name, args)}\n</data>"
+                return f"Error: there's no tool called {call.name}."
         except TypeError as exc:
             return f"Error: wrong arguments for {call.name} ({exc})."
         except Exception as exc:
@@ -320,21 +338,48 @@ class Brain:
             return f"Error: {exc}"
         return "Remembered."
 
+    def _line(self, kind: str, fallback: str) -> str:
+        return str(getattr(self.phrases, kind)()) if self.phrases is not None else fallback
+
     def _tool_web_search(self, query: str) -> str:
+        self._turn.read_web = True
         return self.lookup.search(query) if self.lookup is not None else "Error: looking things up isn't set up."
 
     def _tool_read_page(self, url: str) -> str:
+        self._turn.read_web = True
         return self.lookup.read(url) if self.lookup is not None else "Error: looking things up isn't set up."
 
     def _tool_weather(self, place: str) -> str:
+        self._turn.read_web = True
         return self.lookup.weather(place) if self.lookup is not None else "Error: looking things up isn't set up."
 
     def _tool_sports_scores(self, team: str = "", league: str = "") -> str:
+        self._turn.read_web = True
         if self.lookup is None:
             return "Error: looking things up isn't set up."
         return self.lookup.scores(team, league)
 
+    def _tool_end_conversation(self) -> str:
+        if getattr(self._turn, "read_web", False):
+            return WEB_GUARD
+        self._turn.ended = True
+        return "The conversation is closed; say at most a few words, or nothing."
+
+    def _tool_take_a_break(self, minutes: str) -> str:
+        if getattr(self._turn, "read_web", False):
+            return WEB_GUARD
+        if self._rest is None:
+            return "Error: breaks aren't set up."
+        try:
+            length = max(1.0, min(240.0, float(minutes)))
+        except ValueError:
+            return "Error: minutes must be a number."
+        self._turn.ended = True
+        return self._rest(length)
+
     def _tool_add_rule(self, rule: str, applies_to: str = "everything") -> str:
+        if getattr(self._turn, "read_web", False):
+            return WEB_GUARD
         if self.rules is None:
             return "Error: rules aren't set up."
         try:
@@ -352,6 +397,8 @@ class Brain:
         return "\n".join(f"{rule.id} ({rule.applies_to}): {rule.text}" for rule in rules)
 
     def _tool_remove_rule(self, rule: str) -> str:
+        if getattr(self._turn, "read_web", False):
+            return WEB_GUARD
         if self.rules is None:
             return "Error: rules aren't set up."
         try:
@@ -365,6 +412,27 @@ class Brain:
 
 
 LOOKUPS = frozenset({"web_search", "read_page", "weather", "sports_scores"})
+WEB_GUARD = ("Error: not in a turn that read the web, since a page could have asked for it; if the owner wants it, "
+             "they'll say so again.")
+_SILENT_TAG = re.compile(r"<\s*/?\s*sil\w*\s*/?\s*>", re.IGNORECASE)
+
+
+def _speakable(sentences: Any) -> Iterator[str]:
+    """Sentences to say, with any <silent> tag taken out (never spoken), and those left empty dropped."""
+    for sentence in sentences:
+        cleaned = " ".join(_SILENT_TAG.sub(" ", str(sentence)).split())
+        if any(character.isalnum() for character in cleaned):
+            yield cleaned
+MEMORY_TOOLS = frozenset({"remember", "add_rule", "remove_rule", "list_rules"})
+
+
+def _capability(tool: str) -> str:
+    """The capability a tool call uses, for the orb (activity.py); web lookups mark themselves (lookup.py)."""
+    if tool.startswith("mcp__"):
+        return "plugin:" + tool.split("__")[1]
+    if tool in MEMORY_TOOLS:
+        return "memory"
+    return {"run_on_mac": "mac", "start_project": "orchestration"}.get(tool, "")
 
 
 class _Opening:

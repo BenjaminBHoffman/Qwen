@@ -61,6 +61,26 @@ cp "$here/Info.plist" "$plist"
 plutil -replace CFBundleVersion -string "$(date +%Y%m%d%H%M)" "$plist"
 plutil -replace QwenHome -string "$home_folder" "$plist"
 plutil -replace QwenCommand -string "$command_path" "$plist"
+
+# The icon: one still frame of the living orb, drawn by its own painter (Icon.swift), made into AppIcon.icns. Before
+# signing, so the signature covers it; a failure leaves the default icon and the build goes on.
+scratch="$(mktemp -d)"
+if perl -e 'alarm 30; exec @ARGV' "$app/Contents/MacOS/Qwen" --render-icon "$scratch/icon.png" 2>/dev/null \
+    && [ -s "$scratch/icon.png" ]; then
+  iconset="$scratch/AppIcon.iconset"
+  mkdir -p "$iconset"
+  for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" "$scratch/icon.png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+    sips -z "$((size * 2))" "$((size * 2))" "$scratch/icon.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+  done
+  if iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"; then
+    plutil -replace CFBundleIconFile -string AppIcon "$plist"
+    echo "Drew the icon: the living orb."
+  fi
+else
+  echo "The icon couldn't be drawn; the app keeps the default icon." >&2
+fi
+rm -rf "$scratch"
 plutil -lint "$plist" >/dev/null
 codesign --force --sign "$identity" "$app"
 codesign --verify "$app"

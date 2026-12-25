@@ -13,6 +13,8 @@ from __future__ import annotations
 import importlib.util
 import io
 import logging
+import os
+import pwd
 import threading
 import time
 import wave
@@ -37,6 +39,7 @@ from ..noca.cli import Noca
 from ..noca.targets import Targets
 from ..personas import PersonaError, Personas
 from ..plugins.registry import Plugins
+from ..activity import Activity, using
 from ..agents.lookup import Lookup
 from ..memory_review import Journal, Review
 from ..rules import Facts, Rules
@@ -44,6 +47,7 @@ from ..voice.neural import NeuralKokoro, NeuralTranscriber, SpeakerEmbedder, Spe
 from ..voice.tts import VoiceDesigner
 from ..voice.turn import SmartTurn
 from ..voice.address import Addressing
+from ..voice.phrases import Phrases
 from ..voice.voiceid import VoiceID
 from ..work.events import EventFeed
 from ..work.gate import Gate
@@ -93,7 +97,11 @@ class Core:
         self.gate = Gate(self.store, self.events, lambda: self.settings.noca.mac_approval)
         self.rules = Rules(self.home.rules_file)
         self.facts = Facts(self.home.memory_file)
+        self.activity = Activity()
+        self.phrases = Phrases(self.owner)  # Qwen's own quick lines, varied (voice/phrases.py)
+        self.resting_until = 0.0  # a break the owner asked for ("take five"): see rest()
         self.lookup = Lookup(self.settings.searxng_url)
+        self.lookup.activity = self.activity
         self.journal = Journal(self.home.data / "conversations")
         self.review = Review(self.journal, self.facts, self.client, self.home.data / "memory-review.json")
         self.noca = noca or Noca()
@@ -103,11 +111,12 @@ class Core:
                                          max_milestones=work.max_milestones, review_rounds=work.review_rounds,
                                          coder_turns=work.coder_turns, command_timeout=work.command_timeout,
                                          search=self._search, deliver=self._deliver, rules=self.rules.texts,
-                                         lookup=self.lookup)
+                                         lookup=self.lookup, activity=self.activity)
         self.runner = Runner(self.store, self.events, self.orchestrator, self.workspace_for,
                              on_battery=lambda: bool(power.on_battery()),
                              work_on_battery=lambda: self.settings.lifecycle.work_on_battery,
                              power=power.PowerAssertion(), gate=self.gate, mac_workspace_for=self.mac_workspace_for)
+        self.runner.activity = self.activity  # Mac commands light the orb's Mac structure
         self.personas = Personas(self.home)
         self.personas.seed()
         self.plugins = Plugins(self.home.mcp_file, self.home.logs, core_status=self.core_plugins)
@@ -117,7 +126,8 @@ class Core:
         self.brain = Brain(self.client, store=self.store, runner=self.runner, gate=self.gate,
                            personas=self.personas, settings=lambda: self.settings, persona_changed=self.use_persona,
                            devices=self.devices_text, plugins=self.plugins, rules=self.rules, facts=self.facts,
-                           lookup=self.lookup, journal=self.journal,
+                           lookup=self.lookup, journal=self.journal, activity=self.activity,
+                           phrases=self.phrases, rest=self.rest, owner=self.owner,
                            brain_ready=lambda: self.scheduler.status()["roles"]["brain"]["state"] == "loaded")
         self.speech_server = SpeechServer(self.settings.voice.speech_server_port, self.home.log("speech-server"))
         self.transcriber = self._transcriber() if transcriber == "auto" else transcriber
@@ -198,7 +208,39 @@ class Core:
             return
         self._listened_at = now
         self.lifecycle.wake()
-        self.events.add("listen", "I'm listening.", speak=True, listen=float(self.settings.voice.follow_up_seconds))
+        self.events.add("listen", self.phrases.greeting(), speak=True,
+                        listen=float(self.settings.voice.follow_up_seconds))
+
+    def owner(self) -> str:
+        """The owner's first name, for greetings and the brain: qwen.yaml's ``owner``, or the Mac account's name."""
+        named = str(getattr(self.settings, "owner", "") or "").strip()
+        if not named:
+            try:
+                named = pwd.getpwuid(os.getuid()).pw_gecos.split(",")[0]
+            except (KeyError, OSError):
+                named = ""
+        return " ".join(named.split()[:1])
+
+    def brain_warm(self) -> bool:
+        """Whether the brain can answer at once (loaded), so a greeting can come from it rather than a quick line."""
+        return bool(self.brain._brain_ready())
+
+    # A break ("take five") ----------------------------------------------------------------------------------------
+    def rest(self, minutes: float) -> str:
+        """Quiet for ``minutes``: no announcements (they're shown instead), no conversation without the name, and the
+        models may unload. Calling Qwen by name ends it early (the stream calls unrest)."""
+        self.resting_until = time.monotonic() + minutes * 60
+        self.lifecycle.doze()
+        log.info("Taking a %g-minute break, as asked.", minutes)
+        return f"Resting for {minutes:g} minutes; your name wakes me. Say a few words, at most."
+
+    def resting(self) -> bool:
+        return time.monotonic() < self.resting_until
+
+    def unrest(self) -> None:
+        if self.resting_until:
+            log.info("Called by name: the break is over.")
+        self.resting_until = 0.0
 
     # Smart Turn and voice ID ------------------------------------------------------------------------------------
     @property
@@ -359,7 +401,8 @@ class Core:
     def _review_memory(self) -> None:
         try:
             if self.review.due():
-                self.review.run()
+                with using(self.activity, "memory"):
+                    self.review.run()
         except Exception:
             log.exception("The daily memory review failed")
 

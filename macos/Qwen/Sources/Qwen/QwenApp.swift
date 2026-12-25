@@ -1,5 +1,6 @@
-// Qwen.app: a small floating panel in a corner of the screen, with the orb on top and, when expanded, the Home,
-// Plugins, Devices, and Personas tabs. No Dock icon (LSUIElement); a menu bar item shows, hides, and quits it.
+// Qwen.app: the living orb, floating in a corner of the screen; click it for the Home, Rules, Plugins, Devices, and
+// Personas tabs. No Dock icon (LSUIElement); a menu bar item shows, hides, and quits it, and opening the app again
+// (the Desktop launcher, Spotlight) brings the orb back. `Qwen --render-icon PATH` draws the app's icon (Icon.swift).
 // The panel floats over other windows on every Space, can be dragged, and snaps to the nearest corner when dropped.
 import AppKit
 import QwenKit
@@ -8,6 +9,14 @@ import SwiftUI
 @main
 struct QwenApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
+    init() {
+        // build.sh draws the icon with the orb's own painter this way, before the app has started anything.
+        if let path = IconRenderer.requestedPath(CommandLine.arguments) {
+            let drawn = MainActor.assumeIsolated { IconRenderer.render(to: path) }
+            exit(drawn ? 0 : 1)
+        }
+    }
 
     var body: some Scene {
         MenuBarExtra("Qwen", systemImage: "circle.hexagongrid.circle") {
@@ -28,6 +37,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         model.quit()
+    }
+
+    /// Opened again while running (the Desktop launcher, Spotlight, Finder): the orb comes back if it was hidden.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        panel.show()
+        return false
     }
 }
 

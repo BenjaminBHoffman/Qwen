@@ -93,6 +93,7 @@ class Api:
             ("GET", "/api/rules", self.rules), ("POST", "/api/rules", self.add_rule),
             ("POST", "/api/rules/<rid>/delete", self.remove_rule), ("POST", "/api/memory/forget", self.forget),
             ("POST", "/api/speak", self.speak), ("POST", "/api/addressed", self.addressed),
+            ("POST", "/api/transcribe", self.transcribe),
         ]
 
     # Home -------------------------------------------------------------------------------------------------------
@@ -113,13 +114,25 @@ class Api:
             "events": [{"id": e.id, "kind": e.kind, "text": e.show, "at": e.at} for e in core.events.recent(8)],
             "models": core.scheduler.status(),
             "voice": {"listening": core.transcriber is not None, "speaking": core.speaker is not None},
+            "capabilities": core.activity.listing(core.plugins.capabilities()),
         }
 
     def wake(self, request: Request) -> dict[str, Any]:
+        body = request.json()
         self.core.lifecycle.wake()
-        if request.json().get("listen"):
+        # The wake listener's microphone has no echo cancellation, so it can hear Qwen's own voice: while the app's
+        # stream is up (and hears the same words, through echo cancellation), it only wakes Qwen and never speaks.
+        # Before this, its detections of Qwen's own greeting set off another greeting, again and again (decision 33).
+        heard_by_the_stream = body.get("source") == "wakeword" and self.core.streams > 0
+        if body.get("listen") and not heard_by_the_stream:
             self.core.listening()
         return {"presence": self.core.lifecycle.state}
+
+    def transcribe(self, request: Request) -> dict[str, Any]:
+        """Recognize a WAV: ``qwenbot selftest`` checks recognition on a known sentence in Qwen's own voice."""
+        if self.core.transcriber is None:
+            raise HttpError(503, "Speech recognition isn't installed.")
+        return {"text": self.core.transcriber.transcribe(request.body, "audio/wav")}
 
     def addressed(self, request: Request) -> dict[str, Any]:
         """Whether Qwen would answer these words, heard outside a conversation (``qwenbot selftest`` checks it)."""

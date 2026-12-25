@@ -19,6 +19,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from ..activity import using
 from ..models.client import ModelError
 from .events import EventFeed
 from .gate import Stopped
@@ -106,7 +107,8 @@ class Runner:
                                      stop=self._quit):
                     self.events.add("progress", "Okay, I won't run it.", target=project.id, speak=False)
                     return
-                code, output = self.mac_workspace_for(project).run(command)
+                with using(getattr(self, "activity", None), "mac"):
+                    code, output = self.mac_workspace_for(project).run(command)
                 self.gate.done(project.id, "mac", detail)
                 self.store.log(project.id, -1, "mac", "run", f"$ {command[:160]} -> exit {code}", output[-4000:])
                 tail = output.strip().splitlines()[-1][:200] if output.strip() else ""

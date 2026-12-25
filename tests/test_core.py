@@ -18,6 +18,7 @@ from qwenbot.plugins.mcp import Tool
 from qwenbot.plugins.registry import PluginError, Plugins
 from qwenbot.server import api
 from qwenbot.server.core import Core
+from qwenbot.voice import phrases
 from qwenbot.settings import Settings
 from qwenbot.util import net
 from qwenbot.util.procs import Done
@@ -147,7 +148,9 @@ class BrainTests(TempHome):
                     servers={r: FakeServer(r) for r in catalog.ROLES},
                     noca=Noca("noca", runner=lambda *a, **k: Done(1, "", "")), transcriber=None, speaker=None)
         said = [e["text"] for e in core.brain.converse_stream("hello") if e["type"] == "say"]
-        self.assertEqual(said, ["One moment, I'm waking up.", "Hi."])
+        self.assertEqual(said[1:], ["Hi."])
+        self.assertIn(said[0].replace(f", {core.owner()}", "") if core.owner() else said[0],
+                      [line.format(n="", c="") for line in phrases.WAKING])  # a quick line of its own first
 
     def test_a_vague_brief_is_refused_and_a_good_one_queued(self):
         core = self.make_core({"brain": [

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import secrets
 import struct
 import sys
@@ -48,6 +49,7 @@ from .util.procs import Done, run, which
 Out = Callable[[str], None]
 SCRATCH, FOLDER = "/tmp", "qwen-selftest"  # in the workbench VM
 SAMPLE = "This is how Qwen sounds."
+HEARD = "Please remind me to call my sister about the trip on Friday morning."
 TOOLS = ("git", "python3", "node", "npm", "go", "cargo", "java", "docker", "gh", "rg", "jq", "sqlite3")
 APP_LINE = "This is Qwen's self-test, speaking through the app."
 ADDRESSED = {"Qwen, what's on today?": True, "Hey Gwen, are you there?": True, "I told her about the trip.": False,
@@ -228,6 +230,7 @@ class SelfTest:
             return
         seconds, rate, peak = stats
         self.add(name, True, f"{seconds:.1f} s of speech at {rate} Hz, peak {20 * math.log10(peak):.0f} dB")
+        self.recognition(slug)
         with tempfile.TemporaryDirectory() as scratch:
             path = Path(scratch) / "qwen-voice.wav"
             path.write_bytes(sample.body)
@@ -238,6 +241,28 @@ class SelfTest:
                  if played.ok else played.last_line() or "afplay couldn't play it",
                  fix="Check the output device and volume in System Settings > Sound.", optional=True)
         self.app_voice()
+
+    def recognition(self, slug: str) -> None:
+        """Recognition on clean speech: Qwen says a known sentence, and the recognizer your words go through hears it.
+        If it gets this right, words it gets wrong when you talk come from the microphone, the room, or distance."""
+        name = "Speech recognition (Qwen's own voice, through the recognizer)"
+        sample = self._core("GET", f"/api/personas/{quote(slug)}/preview?text={quote(HEARD)}", timeout=180)
+        answer = None if sample is None or sample.status != 200 else self._core(
+            "POST", "/api/transcribe", raw=sample.body, kind="audio/wav", timeout=90)
+        if answer is None or answer.status != 200:
+            why = "the recognizer isn't installed" if answer is not None and answer.status == 503 else "no answer"
+            self.add(name, False, why, fix="Run the installer again.", optional=answer is not None and
+                     answer.status == 503)
+            return
+        try:
+            heard = str(answer.json().get("text") or "")
+        except ValueError:
+            heard = ""
+        right = _word_accuracy(HEARD, heard)
+        detail = f'{right:.0%} of the words right ("{heard[:70]}")'
+        self.add(name, right >= 0.85, detail + ("; so words it misses when you talk come from the microphone, the "
+                                                "room, or distance" if right >= 0.85 else ""),
+                 fix="The recognizer mishears even clean speech: paste this into the chat.")
 
     def app_voice(self) -> None:
         """The core sends the app a sentence, as it does every reply; the app's log says whether it played."""
@@ -468,14 +493,16 @@ class SelfTest:
     def progress(self, text: str) -> None:
         self.out(f"  ...  {text}")
 
-    def _core(self, method: str, path: str, *, body: dict[str, Any] | None = None,
-              timeout: float = 60) -> net.HttpResponse | None:
+    def _core(self, method: str, path: str, *, body: dict[str, Any] | None = None, raw: bytes | None = None,
+              kind: str = "", timeout: float = 60) -> net.HttpResponse | None:
         headers = {"X-Qwen-Token": self.home.token()}
         if body is not None:
             headers["Content-Type"] = "application/json"
+            raw = json.dumps(body).encode()
+        elif raw is not None:
+            headers["Content-Type"] = kind or "application/octet-stream"
         try:
-            return net.request(method, self.core_url + path, timeout=timeout, headers=headers,
-                               body=None if body is None else json.dumps(body).encode())
+            return net.request(method, self.core_url + path, timeout=timeout, headers=headers, body=raw)
         except net.NetError:
             return None
 
@@ -510,6 +537,18 @@ def _size(size: dict[str, int | None]) -> str:
         return f"{value / GIB:.0f} GB" if value else "? GB"
 
     return f"{size.get('cpus') or '?'} CPUs, {gb(size.get('memory'))} of memory, {gb(size.get('disk'))} of disk"
+
+
+def _word_accuracy(expected: str, heard: str) -> float:
+    """How many of ``expected``'s words ``heard`` got right: one less the word error rate (edit distance)."""
+    want, got = re.findall(r"[a-z']+", expected.lower()), re.findall(r"[a-z']+", heard.lower())
+    previous = list(range(len(got) + 1))
+    for row, word in enumerate(want, 1):
+        current = [row]
+        for column, other in enumerate(got, 1):
+            current.append(min(previous[column] + 1, current[column - 1] + 1, previous[column - 1] + (word != other)))
+        previous = current
+    return max(0.0, 1.0 - previous[-1] / max(1, len(want)))
 
 
 def _seconds(value: float) -> str:

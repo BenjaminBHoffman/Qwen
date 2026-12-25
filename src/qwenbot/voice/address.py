@@ -18,8 +18,12 @@ from collections.abc import Iterable
 SOUNDS_LIKE = ("qwen", "kwen", "gwen", "quinn", "queen", "quen", "kuen", "kwin", "qwin", "quin")
 OPENERS = ("hey", "hi", "hello", "ok", "okay", "so", "oh", "yo", "um", "uh", "and", "alright", "right", "well",
            "please")
-STOPS = ("stop", "wait", "never mind", "nevermind", "cancel", "be quiet", "quiet", "shush", "shut up", "hold on",
-         "enough", "pause", "stop talking", "that's enough")
+STOPS = ("stop", "wait", "cancel", "be quiet", "quiet", "shush", "shut up", "hold on", "enough", "pause",
+         "stop talking", "that's enough", "one sec", "one second")
+# Ends close the conversation, not just the sentence: Qwen stops and waits for its name again (the brain's
+# end_conversation tool catches the rest: "thanks, that's everything", "talk later").
+ENDS = ("never mind", "nevermind", "forget it", "forget about it", "cancel that", "that's all", "that's it",
+        "no thanks", "nothing", "all good", "i'm good", "we're done", "bye", "goodbye", "nothing else")
 WAKES = ("", "wake up", "wake", "you there", "are you there")
 _SENTENCE = re.compile(r"(?<=[.!?])\s+")
 _WORDS = re.compile(r"[a-z0-9']+")
@@ -31,7 +35,7 @@ class Addressing:
         self.names = tuple(cleaned)
         spelled = "|".join(r"\W+".join(map(re.escape, name.split())) for name in cleaned) or "qwen"
         openers = "|".join(map(re.escape, OPENERS))
-        self._start = re.compile(rf"^\W*(?:(?:{openers})\b\W*){{0,2}}(?:{spelled}|q[\s-]+wh?en)\b[\s,.!?:;-]*",
+        self._start = re.compile(rf"^\W*(?:(?:{openers})\b\W*){{0,2}}(?P<name>{spelled}|q[\s-]+wh?en)\b[\s,.!?:;-]*",
                                  re.IGNORECASE)
 
     def named(self, text: str) -> str | None:
@@ -43,6 +47,30 @@ class Addressing:
             if match:
                 return " ".join([sentence[match.end():], *sentences[index + 1:]]).strip()
         return None
+
+    def canonical(self, text: str, name: str = "Qwen", *, spellings: Iterable[str] = SOUNDS_LIKE) -> str:
+        """``text`` with the name spelled properly where it addresses Qwen ("Gwen, what's up?" becomes "Qwen, what's
+        up?"), so the brain isn't thrown by recognition's spelling. Only recognition's spellings of Qwen are changed:
+        a persona's own name ("Jarvis, ...") stays."""
+        sounds = {" ".join(_WORDS.findall(spelling.lower())) for spelling in (*spellings, *SOUNDS_LIKE)}
+        sentences = _SENTENCE.split(" ".join(text.split()))
+        for index, sentence in enumerate(sentences):
+            match = self._start.match(sentence)
+            if match:
+                heard = " ".join(_WORDS.findall(match.group("name").lower()))
+                if heard in sounds or heard.startswith("q "):
+                    sentences[index] = sentence[:match.start("name")] + name + sentence[match.end("name"):]
+                break
+        return " ".join(sentences)
+
+    @staticmethod
+    def is_end(text: str) -> bool:
+        """A short "never mind", "that's all", "bye": the conversation is over."""
+        words = _WORDS.findall(text.lower())
+        if not 1 <= len(words) <= 4:
+            return False
+        said = " " + " ".join(words) + " "
+        return any(f" {phrase} " in said for phrase in ENDS)
 
     @staticmethod
     def is_stop(text: str) -> bool:

@@ -116,18 +116,15 @@ struct StatusColumn: View {
     }
 }
 
-/// The orb as a control: click it to open or close the panel; hold it, then drag, to move it to another corner.
+/// The orb as a control: click it to open or close the panel; hold it, or drag it, to move it to another corner.
+/// The mouse is AppKit's (OrbHitView), so a click lands even while the panel isn't the key window.
 struct OrbButton: View {
     @ObservedObject var model: AppModel
-    @StateObject private var hold = HoldState()  // not @State: see PersonaForm in PersonasView.swift
 
     var body: some View {
-        OrbView(model: model)
+        OrbView(model: model, onClick: { toggle() }, onMove: { phase in model.onMove?(phase) })
             .frame(width: 180, height: 180)
             .background(Circle().fill(Color.black.opacity(0.012)))  // nearly invisible, but it takes the clicks
-            .contentShape(Circle())
-            .gesture(holdToMove.exclusively(before: TapGesture().onEnded { toggle() }))
-            .accessibilityAction { toggle() }
     }
 
     private func toggle() {
@@ -135,30 +132,6 @@ struct OrbButton: View {
             model.expanded.toggle()
         }
     }
-
-    /// Held for a third of a second, the orb lifts: the panel follows the pointer, then settles in the nearest corner.
-    private var holdToMove: some Gesture {
-        LongPressGesture(minimumDuration: 0.35)
-            .sequenced(before: DragGesture(minimumDistance: 0))
-            .onChanged { value in
-                guard case .second(true, _) = value else { return }
-                if !hold.moving {
-                    hold.moving = true
-                    model.onMove?(.began)
-                }
-                model.onMove?(.changed)
-            }
-            .onEnded { _ in
-                guard hold.moving else { return }
-                hold.moving = false
-                model.onMove?(.ended)
-            }
-    }
-}
-
-/// Whether the orb is being moved (an object, not `@State`: see PersonaForm in PersonasView.swift).
-final class HoldState: ObservableObject {
-    var moving = false
 }
 
 /// The tabs, as a row of HUD keys: the open one lit, with an amber line under it.

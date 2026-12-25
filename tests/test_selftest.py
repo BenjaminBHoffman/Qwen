@@ -4,6 +4,7 @@ terminal controller really runs the commands, in a scratch folder standing in fo
 from __future__ import annotations
 
 import io
+from types import SimpleNamespace
 import itertools
 import math
 import struct
@@ -74,6 +75,8 @@ class SelfTestTests(TempHome):
                          speaker=self.voice)
         self.core.settings.port = 0
         self.core.streams = 1  # the app's audio stream is connected
+        self.core.transcriber = SimpleNamespace(transcribe=lambda body, kind: self.heard)  # hears the voice sample
+        self.heard = "Please remind me to call my sister about the trip on Friday morning."
         self.app_says: str | None = PLAYED  # what the app logs when the core sends it the self-test's sentence
         announce = self.core.events.add
 
@@ -112,7 +115,8 @@ class SelfTestTests(TempHome):
         self.assertEqual(self.selftest().run(), 0)
         names = [line.split(":")[0][5:] for line in self.lines("ok")]
         self.assertEqual(names, ["Qwen's core", "What the app reads", "Who Qwen answers", "Brain core (Qwen4)",
-                                 "Orchestration core (Glimmer)", "Qwen's voice", "This Mac's speakers",
+                                 "Orchestration core (Glimmer)", "Qwen's voice",
+                                 "Speech recognition (Qwen's own voice, through the recognizer)", "This Mac's speakers",
                                  "Qwen speaking through the app", "Looking things up (weather, scores, the web)",
                                  "Pages drawn by JavaScript (Obscura)", "Colima (Docker, where NOCA's sandboxes run)",
                                  "Workbench VM", "NOCA's services on the workbench",
@@ -223,4 +227,14 @@ class SelfTestTests(TempHome):
         self.lookup.obscura = ""
         self.assertEqual(self.selftest(quick=True).run(), 0)
         self.assertTrue(self.lines("note Pages drawn by JavaScript (Obscura): not installed"))
+
+    def test_a_recognizer_that_mishears_clean_speech_is_a_fix_and_says_so(self):
+        self.heard = "Please remind me to fall my sister a bout the trip on fried a morning."
+        self.selftest(quick=True).run()
+        self.assertTrue(self.lines("FIX  Speech recognition (Qwen's own voice, through the recognizer)"))
+
+    def test_accurate_recognition_points_at_the_microphone_and_the_room(self):
+        self.selftest(quick=True).run()
+        self.assertTrue(any("100% of the words right" in line and "come from the microphone" in line
+                            for line in self.said))
 

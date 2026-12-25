@@ -15,6 +15,21 @@ public struct Summary: Decodable, Equatable {
     public var events: [EventInfo]
     public var models: ModelsStatus
     public var voice: VoiceInfo?
+    public var capabilities: [CapabilityInfo]?
+}
+
+/// One of Qwen's capabilities (activity.py): the orb draws an orbiting structure for each, with strands to the ones
+/// in use.
+public struct CapabilityInfo: Decodable, Equatable, Identifiable {
+    public var id: String
+    public var name: String
+    public var active: Bool
+
+    public init(id: String, name: String, active: Bool) {
+        self.id = id
+        self.name = name
+        self.active = active
+    }
 }
 
 public struct PersonaRef: Decodable, Equatable {

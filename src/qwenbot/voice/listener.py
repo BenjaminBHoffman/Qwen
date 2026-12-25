@@ -95,7 +95,7 @@ class Listener:
                 log.info("Heard the wake phrase while Qwen was speaking (score %.2f); ignored.", score)
                 continue
             try:
-                answer = self._remote.act("wake", listen=True)
+                answer = self._remote.act("wake", listen=True, source="wakeword")
             except ResourceError as exc:
                 self._say(f"Heard it (score {score:.2f}), but the voice server refused: {exc}")
                 continue

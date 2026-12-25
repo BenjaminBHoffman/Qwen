@@ -33,16 +33,19 @@ memory (it works with less, slowly); about 90 GB free.
 
 ## Use
 
-- **Talk**: start with its name: "Qwen, what's on today?" (or say "Qwen wake up", or tap the orb). For a few seconds
-  after it answers, carry on without the name. It ignores everything else in the room: other people, the TV,
-  noises. To interrupt, say "Qwen, stop" (or just "stop" while it talks). It speaks unprompted only about the work
-  you gave it.
+- **Start**: double-click Qwen on your Desktop (the installer puts it there).
+- **Talk**: start with its name: "Hey Qwen", "Qwen, you there?", "Qwen, what's on today?". For a few seconds after it
+  answers, carry on without the name. It ignores everything else in the room: other people, the TV, noises. "Stop"
+  or "wait" interrupts it; "never mind" or "that's all" ends the conversation; "take five" (or "give me ten
+  minutes") quiets it until the time's up or you call it. It speaks unprompted only about the work you gave it.
 - **Build something**: describe it ("make me a command-line tool that tracks my running times"). Qwen asks a
   question or two, then starts a project. You'll hear when milestones finish, when it needs a decision, and when
   it's done; then it offers to copy the project to `~/Qwen Projects`.
-- **The orb**: a turning sphere of amber light around a swirling core, inside a HUD. It always moves; it ripples with
-  your voice, spins fast and lights up while it thinks, swells as it speaks, and turns red-orange when something
-  needs you. Click it to open or close the panel; hold it, then drag, to move it to another corner.
+- **The orb**: a living core of circuit traces, with an orbiting structure for each of Qwen's capabilities (web
+  search, orchestration, coding, your Mac, memory, and every plugin you add). While Qwen uses one, strands of light
+  run from the core to it. It ripples with your voice, lights up while it thinks, swells as it speaks, and turns
+  red-orange when something needs you; point at a structure to see its name. Click the orb to open or close the
+  panel; hold or drag it to move it to another corner.
 - **Looking things up**: ask for the weather, a score ("how are the Eagles doing?"), the news, or anything current;
   Qwen searches the web, reads pages (Obscura renders ones drawn by JavaScript), and answers from what it found.
 - **The panel**: drag it to any corner; the chevron opens the tabs.

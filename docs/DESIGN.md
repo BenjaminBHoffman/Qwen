@@ -220,3 +220,37 @@ containment, and the app is new. Ported modules keep their original comments, in
     the same: rules.json and memory.md, shown in the Rules tab, the brain saving lasting facts as they come up, and
     a daily review while it dozes that notes what the day's turns showed ("(noticed)"). Hindsight is the step to
     take if the memory outgrows the prompt.
+
+32. **The orb shows Qwen's capabilities, and what it's using** (activity.py, OrbView.swift). A living core (a sphere
+    of circuit traces with sparks, rings turning around a white-hot nucleus, a beam while it thinks), a mantle and a
+    ring of data around it, and an orbiting structure for each capability: web search, orchestration, coding, the
+    Mac, memory, and one per enabled plugin, so a plugin the owner adds gets its own. Strands with light running
+    along them join the core to each capability in use. The core marks use where the work happens (the lookups, the
+    orchestrator's calls, each coding attempt, Mac commands, memory, plugin tools), each lingering three seconds,
+    and lists the capabilities in the summary the app reads every second. Found live (December 2026): the orb's
+    SwiftUI gestures (a hold-and-drag paired exclusively with a tap) never delivered the click, and its HUD drew
+    corner brackets; the mouse is now AppKit's (OrbHitView: accepts the first click while the panel isn't key, never
+    drags the window by itself, round hit area), and the brackets are gone.
+
+33. **A conversation that feels human** (voice/phrases.py, voice/address.py, voice/stream.py, agents/brain.py).
+    Found live (December 2026): "Hey Qwen" set off "I'm listening." again and again. The wake listener's
+    microphone has no echo cancellation, so it heard Qwen's greeting, took it for the wake phrase just after its
+    guard ran out, and asked for another. While the app's stream is up (it hears the same words, through echo
+    cancellation), the listener now only wakes Qwen and never speaks. "Hey Qwen" and "Qwen, you there?" reach the
+    brain, which greets back in its own words; while it's still loading, a quick varied line answers instead (with
+    the owner's first name now and then, from qwen.yaml's `owner` or the Mac account). The brain is told to talk like
+    a quick-witted friend, with no stock assistant lines. "Never mind", "forget it", "that's all" end the
+    conversation (the name is needed again); "stop", "wait" only stop the sentence; other wordings reach the brain's
+    end_conversation tool. "Take five" and its kin reach take_a_break: announcements wait, the models may unload, and
+    only the name wakes Qwen. The <silent> rule now lives only in the marker on the turns it's for, and a <silent>
+    tag is never spoken. In a turn that read the web, the tools that change Qwen's own state (ending, breaks, rules)
+    are refused, since a page could have asked for them. Recognition: half a second of audio before each turn
+    (was 0.3 s), recognition's spellings of the name become "Qwen" before the brain sees them, and the self-test
+    runs a known sentence in Qwen's voice through the recognizer, to tell a recognizer's mistakes from a
+    microphone's or a room's.
+
+34. **A Desktop launcher with the orb as its icon** (Icon.swift, build.sh, Install.command). The app draws its own
+    icon: one still frame of the living orb, by the same painter, on a dark macOS-shaped plate (`Qwen --render-icon
+    PATH`); build.sh makes AppIcon.icns from it with sips and iconutil before signing. The installer links the app
+    onto the Desktop; opening it while Qwen runs brings the orb back. Finder shows every icon as a still image, so the
+    launcher can't move; the orb comes alive once Qwen is open.

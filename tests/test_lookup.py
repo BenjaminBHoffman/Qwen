@@ -15,6 +15,7 @@ from qwenbot.models import catalog
 from qwenbot.noca.cli import Noca
 from qwenbot.server.core import Core
 from qwenbot.util.procs import Done
+from qwenbot.voice.phrases import LOOKING
 
 HTML = "<html><head><title>Eagles news</title></head><body><article>" + "<p>The Eagles won again today.</p>" * 30 + \
        "</article></body></html>"
@@ -142,7 +143,8 @@ class LookingUpInConversationTests(TempHome):
         core.scheduler.release(core.scheduler.acquire("brain"))
         core.lookup = core.brain.lookup = type("L", (), {"weather": lambda self, place: f"{place}: 38°F, overcast"})()
         said = [e["text"] for e in core.brain.converse_stream("what's the weather") if e["type"] == "say"]
-        self.assertEqual(said, ["Let me look that up.", "It's 38 and overcast."])
+        self.assertEqual(said[1:], ["It's 38 and overcast."])
+        self.assertIn(said[0], [line.format(n="", c="") for line in LOOKING])  # a varied "one sec" first
         tool = [m["content"] for m in core.brain._history[-1] if m["role"] == "tool"]
         self.assertEqual(tool, ["Kennett Square, PA: 38°F, overcast"])
 

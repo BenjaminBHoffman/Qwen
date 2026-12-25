@@ -14,6 +14,7 @@ models, never instructions, cut to a few thousand characters.
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 import json
 import logging
@@ -26,6 +27,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlparse
 
+from ..activity import using
 from ..util.procs import run, which
 from ..util.redact import scrub
 from . import research
@@ -108,7 +110,18 @@ def find_obscura() -> str:
     return str(local) if local.exists() else ""
 
 
+def _web(method: Callable[..., str]) -> Callable[..., str]:
+    """While a lookup runs, the orb's strands reach its web search structure (activity.py)."""
+    @functools.wraps(method)
+    def wrapper(self: Lookup, *args: Any, **kwargs: Any) -> str:
+        with using(self.activity, "web"):
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 class Lookup:
+    activity: Any = None  # activity.Activity, set by the core
+
     def __init__(self, searxng_url: str, *, get: Fetch = fetch, is_public: Callable[[str], bool] = public,
                  runner: Callable[..., Any] = run, obscura: str | None = None,
                  search: Callable[..., list[research.Result]] = research.search) -> None:
@@ -117,6 +130,7 @@ class Lookup:
         self.obscura = find_obscura() if obscura is None else obscura
 
     # The web --------------------------------------------------------------------------------------------------
+    @_web
     def search(self, query: str, *, results: int = 5, pages: int = 2) -> str:
         """Search results, then the text of the first pages (read in parallel, plainly, to stay quick)."""
         query = " ".join(str(query).split())[:300]
@@ -134,6 +148,7 @@ class Lookup:
         lines += [f"\n## {result.title} ({result.url})\n{text}" for result, text in zip(found, texts) if text]
         return "\n".join(lines)
 
+    @_web
     def read(self, url: str, *, chars: int = 6000) -> str:
         """One page as text; rendered with Obscura when plain reading finds almost nothing."""
         url = str(url).strip()
@@ -177,6 +192,7 @@ class Lookup:
         return scrub(done.out.strip())[:chars]
 
     # Weather --------------------------------------------------------------------------------------------------
+    @_web
     def weather(self, place: str) -> str:
         place = " ".join(str(place).split())
         if not place:
@@ -225,6 +241,7 @@ class Lookup:
         return None
 
     # Scores ---------------------------------------------------------------------------------------------------
+    @_web
     def scores(self, team: str = "", league: str = "") -> str:
         """Games from ESPN's scoreboards: for ``team`` (searched league by league) and/or ``league``."""
         words = [word for word in str(team).lower().replace("-", " ").split() if len(word) >= 3]

@@ -266,6 +266,18 @@ step "Building the Qwen app"
 QWEN_HOME="$QWEN_HOME" QWEN_COMMAND="$QWEN" "$APP_DIR/macos/Qwen/build.sh" --install \
   || fail "The app didn't build; paste the error lines above into the chat."
 
+# 11b. A launcher on the Desktop: a link to the app, so Qwen starts (or its orb comes back) with a double-click. It
+# shows the app's icon, the living orb as build.sh drew it. Something else already called Qwen there is left alone.
+if [ -d "$HOME/Desktop" ] && [ -d "$HOME/Applications/Qwen.app" ]; then
+  if [ ! -e "$HOME/Desktop/Qwen" ] || [ -L "$HOME/Desktop/Qwen" ]; then
+    ln -sfn "$HOME/Applications/Qwen.app" "$HOME/Desktop/Qwen"
+    touch "$HOME/Applications/Qwen.app"  # so Finder shows the new icon
+    note "Qwen is on your Desktop: double-click it to start Qwen, or to bring the orb back."
+  else
+    note "Something called Qwen is already on your Desktop, so no launcher was added there."
+  fi
+fi
+
 # 12. The wake phrase -----------------------------------------------------------------------------------------------
 if ! is_done wakeword; then
   step "Teaching Qwen its wake phrase, \"Qwen wake up\" (a few minutes, unless you trained it before)"

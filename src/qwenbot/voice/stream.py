@@ -229,7 +229,7 @@ class AudioSession:
     """One connection of the audio stream: the reader takes turns; each turn's answer, and each announcement, runs on
     its own thread; a watcher tells the app when the lifecycle changes, and says announcements when the app is free."""
 
-    preroll_frames = 15
+    preroll_frames = 25  # half a second before the voice starts, so the first syllable isn't lost
     shortest_ms = 300  # outside a conversation, a shorter sound (a knock, a click) isn't worth recognising
     partial_every_ms = 300
     watch_every = 0.2
@@ -428,7 +428,17 @@ class AudioSession:
         if kind == "ignore":
             self._dismiss(text)
             return
+        if kind in ("named", "wake", "stop", "end"):  # called by name, or answered in the conversation
+            unrest = getattr(self.server, "unrest", None)
+            if callable(unrest) and kind != "end":
+                unrest()
+            text = self._addressing().canonical(text, spellings=self._voice("name_sounds_like", ()))
         self._send({"type": "heard", "text": text, "final": True})
+        if kind == "end":
+            self._end_conversation()
+            return
+        if kind == "wake" and self._brain_warm():
+            kind = "named"  # the brain greets back in its own words; a quick line only while it loads
         if kind == "stop":
             self._interrupt()
             self._listen_until = max(self._listen_until, self.clock() + self._follow_up())
@@ -456,11 +466,15 @@ class AudioSession:
             return "ignore"  # Qwen's own voice, heard back through the speakers
         rest = addressing.named(text)
         if rest is not None:
+            if addressing.is_end(rest):
+                return "end"
             if addressing.is_stop(rest):
                 return "stop"
             if addressing.is_wake(rest):
                 return "stop" if barge else "wake"
             return "named"
+        if (barge or conversation) and addressing.is_end(text):
+            return "end"
         if (barge or conversation) and addressing.is_stop(text):
             return "stop"
         if barge:
@@ -472,6 +486,14 @@ class AudioSession:
         if not needs_name and lifecycle is not None and lifecycle.state == "awake":
             return "named"
         return "ignore"
+
+    def _end_conversation(self) -> None:
+        """"Never mind": stop talking, forget a greeting not yet said, and wait for the name again."""
+        self._interrupt()
+        self._listen_until = 0.0
+        self._waiting = deque(item for item in self._waiting if item[1].kind != "listen")
+        log.info("The owner ended the conversation.")
+        self._set_state(self._idle_state())
 
     def _dismiss(self, text: str = "") -> None:
         """A turn that wasn't for Qwen: dropped, with any words already shown cleared. Only its first word is logged,
@@ -505,7 +527,7 @@ class AudioSession:
         if follow_up:
             options["follow_up"] = True
         events = self.server.converse_stream(text, **options)
-        spoke = False
+        spoke = ended = False
         try:
             for event in events:
                 if cancel.is_set():
@@ -519,13 +541,16 @@ class AudioSession:
                 elif event["type"] == "silent":  # heard in the conversation, but not meant for Qwen
                     self._send({"type": "heard", "text": "", "final": True})
                 elif event["type"] == "done":
+                    ended = bool(event.get("ended"))
                     self._send({"type": "done", "timing": event["timing"], "follow_up": event["follow_up"]})
         except Exception:
             log.exception("A turn on the audio stream failed")
         finally:
             events.close()
         with self._lock:
-            if spoke and not cancel.is_set():  # the conversation stays open a few seconds after Qwen speaks
+            if ended:  # the brain closed the conversation (end_conversation, take_a_break)
+                self._listen_until = 0.0
+            elif spoke and not cancel.is_set():  # the conversation stays open a few seconds after Qwen speaks
                 self._listen_until = max(self._listen_until,
                                          max(self._playing_until, self.clock()) + self._follow_up())
             if not cancel.is_set() and self._hearing is None:
@@ -601,7 +626,7 @@ class AudioSession:
     def _say_next(self) -> None:
         """Start saying the next announcement, once nobody is talking and nothing else is being said."""
         if (not self._waiting or self._saying is not None or self._hearing is not None or self._busy()
-                or self.detector.in_turn):
+                or self.detector.in_turn or self._resting()):
             return
         received, event = self._waiting.popleft()
         if self.clock() - received > self.stale_seconds:
@@ -661,7 +686,14 @@ class AudioSession:
 
     def _in_conversation(self) -> bool:
         """A conversation is open (Qwen spoke a moment ago, asked something, or was just woken): no name needed."""
-        return self.clock() < self._listen_until
+        return self.clock() < self._listen_until and not self._resting()
+
+    def _resting(self) -> bool:
+        """A break the owner asked for ("take five"): only the name counts, and announcements wait."""
+        return bool(getattr(self.server, "resting", lambda: False)())
+
+    def _brain_warm(self) -> bool:
+        return bool(getattr(self.server, "brain_warm", lambda: True)())
 
     def _idle_state(self) -> str:
         if self._in_conversation():
