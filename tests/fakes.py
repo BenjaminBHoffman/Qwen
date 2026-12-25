@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -20,6 +22,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from qwenbot.home import Home  # noqa: E402
 from qwenbot.models.client import Reply, ToolCall  # noqa: E402
+from qwenbot.util.procs import Done  # noqa: E402
 
 
 class TempHome(unittest.TestCase):
@@ -196,3 +199,91 @@ class FakeWorkspace:
 
     def diff(self, since: str = "") -> str:
         return "\n".join(f"+++ {name}" for name in sorted(self.files))
+
+
+class Workbench:
+    """``noca`` and ``multipass`` for one workbench VM whose /tmp and home folder are local folders, so its commands,
+    files, git, and tar really run (in those folders, with HOME pointing at the VM's home)."""
+
+    def __init__(self, root: Path) -> None:
+        self.tmp, self.home = root / "vm-tmp", root / "vm-home"
+        self.tmp.mkdir()
+        self.home.mkdir()
+        self.services = "running"
+        self.read_shape = "content"  # or "odd": /file/read answers in a shape Qwen doesn't know
+        self.finishes = True  # whether an async operation ever reports finishing
+        self.operations: dict[str, dict] = {}
+        self.seen: list[list[str]] = []
+        self.played: list[str] = []  # files afplay was asked to play
+
+    def local(self, text: str) -> str:
+        """The VM's /tmp paths (Qwen's are all /tmp/qwen-...) in a command or path, as their local folder."""
+        return str(self.tmp) if text == "/tmp" else text.replace("/tmp/qwen-", f"{self.tmp}/qwen-")
+
+    def execute(self, body: dict) -> dict:
+        done = self.shell(["bash", "-c", self.local(body["command"])], cwd=self.local(body["working_directory"]))
+        return {"success": done.returncode == 0, "output": done.stdout, "error": done.stderr,
+                "return_code": done.returncode}
+
+    def shell(self, argv: list[str], cwd: str = "/") -> subprocess.CompletedProcess[str]:
+        return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=60,
+                              env={**os.environ, "HOME": str(self.home), "GIT_CONFIG_NOSYSTEM": "1"})
+
+    def controller(self, method: str, path: str, body: dict | None) -> tuple[int, object]:
+        if path == "/command/execute":
+            return 200, self.execute(body)
+        if path == "/command/execute-async":
+            self.operations["op-1"] = self.execute(body)
+            return 200, {"operation_id": "op-1"}
+        if path.startswith("/operation/"):
+            result = self.operations[path.rsplit("/", 1)[1]]
+            return 200, {"status": "completed", "result": result} if self.finishes else {"status": "busy"}
+        if path == "/file/write":
+            Path(self.local(body["path"])).write_text(body["content"])
+            return 200, {"success": True}
+        if path == "/file/read":
+            text = Path(self.local(body["path"])).read_text()
+            return 200, {"success": True, "content": text} if self.read_shape == "content" else {"text": text}
+        return 404, {"detail": "no such route"}
+
+    def noca(self, args, **kwargs) -> Done:
+        command = list(args[1:])
+        self.seen.append(command)
+        if command[:3] == ["vm", "services", "status"]:
+            return Done(0, json.dumps({"state": self.services}), "")
+        if command[:3] in (["task", "session", "start"], ["vm", "services", "start"]) or command[:1] == ["version"]:
+            return Done(0, "", "")
+        if command[:2] == ["router", "probe"]:
+            return Done(0, "Router probe succeeded.\n", "")
+        if command[:2] == ["task", "send"]:
+            options = dict(zip(command[3::2], command[4::2], strict=False))
+            body = json.loads(options["--json"]) if "--json" in options else None
+            status, answer = self.controller(options["--method"], options["--path"], body)
+            return Done(0, "progress line\n" + json.dumps({"ok": True, "data": {"status_code": status,
+                                                                              "body": answer}}), "")
+        return Done(1, "", f"unexpected noca {command}")
+
+    def multipass(self, args, **kwargs) -> Done:
+        command = list(args[1:])
+        if command[:1] == ["info"]:
+            return Done(0, json.dumps({"info": {command[1]: {"state": "Running", "cpu_count": "4"}}}), "")
+        if command[:1] == ["get"]:
+            return Done(0, {"cpus": "4", "memory": "4.0GiB", "disk": "40.0GiB"}[command[1].rsplit(".", 1)[1]], "")
+        if command[:1] == ["exec"]:
+            done = self.shell([self.local(arg) for arg in command[command.index("--") + 1:]])
+            return Done(done.returncode, done.stdout, done.stderr)
+        if command[:1] == ["transfer"]:
+            shutil.copy(self.local(command[1].split(":", 1)[1]), command[2])
+            return Done(0, "", "")
+        if Path(args[0]).name == "afplay":
+            self.played.append(command[0])
+            return Done(0, "", "")
+        if Path(args[0]).name == "system_profiler":
+            return Done(0, json.dumps({"SPAudioDataType": [{"_items": [
+                {"_name": "Studio Display Speakers"},
+                {"_name": "MacBook Pro Speakers", "coreaudio_default_audio_output_device": "spaudio_yes"}]}]}), "")
+        if Path(args[0]).name == "colima":
+            return Done(0, "", 'level=info msg="colima is running"\n')
+        if command == ["-x", "Qwen"] or args[0] == "pgrep":
+            return Done(0, "123\n", "")
+        return Done(1, "", f"unexpected {args}")

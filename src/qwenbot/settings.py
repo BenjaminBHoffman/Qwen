@@ -23,6 +23,7 @@ import yaml
 
 from .home import Home
 from .util.fsutil import write_atomic
+from .voice.address import SOUNDS_LIKE
 
 log = logging.getLogger(__name__)
 
@@ -119,6 +120,8 @@ class Voice:
     smart_turn: bool = True
     design_model: str = "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit"
     voice_id_threshold: float = 0.55
+    needs_name: bool = True
+    name_sounds_like: list[str] = field(default_factory=lambda: list(SOUNDS_LIKE))
 
 
 @dataclass
@@ -311,6 +314,10 @@ def render(s: Settings) -> str:
         f"  smart_turn: {str(s.voice.smart_turn).lower()}          # Smart Turn decides when you've finished\n"
         f"  design_model: {q(s.voice.design_model)}\n"
         f"  voice_id_threshold: {s.voice.voice_id_threshold:g}   # how close a voice must be to your voiceprint\n"
+        f"  needs_name: {str(s.voice.needs_name).lower()}          # answer only to \"Qwen, ...\", in a conversation, "
+        "or with its own updates\n"
+        f"  name_sounds_like: [{', '.join(q(name) for name in s.voice.name_sounds_like)}]"
+        "   # how speech recognition spells the name\n"
         "remote:\n"
         f"  enabled: {str(s.remote.enabled).lower()}             # phones and PCs over Tailscale Serve\n"
         f"  allowed_logins: {logins}\n"

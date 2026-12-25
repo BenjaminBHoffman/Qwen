@@ -66,7 +66,7 @@ final class FloatingPanel: NSPanel {
 @MainActor
 final class CornerPanelController: NSObject, NSWindowDelegate {
     static let compact = CGSize(width: 196, height: 196)
-    static let expanded = CGSize(width: 380, height: 620)
+    static let expanded = CGSize(width: 390, height: 680)
 
     private let model: AppModel
     private var panel: FloatingPanel?
@@ -93,6 +93,7 @@ final class CornerPanelController: NSObject, NSWindowDelegate {
             made.backgroundColor = .clear
             made.isOpaque = false
             made.hasShadow = true
+            made.appearance = NSAppearance(named: .darkAqua)  // the HUD is dark; system controls should match
             made.hidesOnDeactivate = false
             made.delegate = self
             let host = NSHostingView(rootView: PanelView(model: model))

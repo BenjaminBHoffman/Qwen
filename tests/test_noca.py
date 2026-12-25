@@ -24,9 +24,16 @@ class FakeMultipass:
         self.state, self.values = state, {"cpus": cpus, "memory": memory, "disk": disk}
         self.powers_off, self.stops, self.exists = powers_off, stops, exists
         self.calls: list[list[str]] = []
+        self.colima_running, self.colima_starts = True, True
+        self.colima: list[list[str]] = []
 
     def __call__(self, args, **kwargs):
         command = list(args[1:])
+        if args[0].rsplit("/", 1)[-1] == "colima":  # Colima, kept apart from the multipass calls
+            self.colima.append(command)
+            if command == ["start"] and self.colima_starts:
+                self.colima_running = True
+            return Done(0 if self.colima_running else 1, "", "" if self.colima_running else "colima is not running")
         self.calls.append(command)
         verb = command[0]
         if verb == "info":
@@ -175,6 +182,24 @@ class ReadyTests(unittest.TestCase):
         self.assertIn("NOCA's services on vm-1 didn't start (stopped)", str(error))
         self.assertNotIn("\n", str(error))
         self.assertIn("[SERVICES] Checking NOCA services", "".join(error.__notes__))
+
+
+class ColimaTests(unittest.TestCase):
+    def test_colima_is_started_when_it_isnt_running_and_left_alone_when_it_is(self):
+        multipass = FakeMultipass()
+        targets_for(multipass, FakeNoca()).ready("local", vm=False)
+        self.assertEqual(multipass.colima, [["status"]])
+        multipass.colima_running = False
+        targets_for(multipass, FakeNoca()).ready("local", vm=False)
+        self.assertEqual(multipass.colima[1:], [["status"], ["start"]])
+
+    def test_colima_that_wont_start_says_so_before_any_noca_call(self):
+        multipass, noca = FakeMultipass(), FakeNoca()
+        multipass.colima_running = multipass.colima_starts = False
+        with self.assertRaises(TargetError) as caught:
+            targets_for(multipass, noca).ready("vm-1")
+        self.assertIn("Colima (Docker for NOCA's sandboxes) didn't start", str(caught.exception))
+        self.assertEqual(noca.calls, [])
 
 
 class SetupTests(TempHome):

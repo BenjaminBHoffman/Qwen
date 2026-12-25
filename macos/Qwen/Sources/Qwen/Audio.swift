@@ -42,6 +42,8 @@ final class AudioSink {
 }
 
 /// The microphone and the speakers. Methods are called on the main thread; audio arrives on its own queue.
+/// The speakers are ready from launch, so Qwen speaks whether or not the microphone is allowed; the microphone, and
+/// with it voice processing (echo cancellation), joins once it is (`configure(microphone:)`).
 final class AudioIO {
     let sink = AudioSink()
     private let engine = AVAudioEngine()
@@ -52,12 +54,18 @@ final class AudioIO {
     private var micResampler: MonoResampler?
     private var players: [Double: MonoResampler] = [:]
     private var capturing = false
-    private var configured = false
+    private var outputReady = false
+    private var microphone = false
+    private var tapped = false
+    private var builtAt = Date.distantPast
     private var pending: Set<Int> = []
     private var generation = 0
     private var idleSince: Date?
     private var observer: NSObjectProtocol?
     private(set) var echoCancelled = false
+    /// Whether to use voice processing (echo cancellation) with the microphone: on, unless the owner turned it off
+    /// (`defaults write local.qwen.agent echoCancellation -bool NO`, then reopen Qwen).
+    var echoWanted = true
     private(set) var hello = (rate: 16_000, format: "s16le", channels: 1)
     private(set) var problem = ""
     var onPlayed: (@MainActor (Int) -> Void)?
@@ -72,45 +80,35 @@ final class AudioIO {
     var playing: Bool { !pending.isEmpty }
     var running: Bool { engine.isRunning }
 
-    /// Voice processing, the player, and the microphone's tap; call once the microphone is allowed.
-    func configure() {
-        guard !configured else { return }
-        configured = true
-        let input = engine.inputNode
-        do {
-            try input.setVoiceProcessingEnabled(true)
-            echoCancelled = true
-            input.isVoiceProcessingAGCEnabled = false
-            input.voiceProcessingOtherAudioDuckingConfiguration =
-                AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false, duckingLevel: .min)
-        } catch {
-            echoCancelled = false
-            problem = "Echo cancellation isn't available with these speakers and microphone, so Qwen may hear "
-                + "itself; headphones help."
+    /// The speakers, and the microphone too when it's allowed. Called at launch, and again once the microphone is
+    /// allowed; anything already set up as asked is left alone.
+    func configure(microphone allowed: Bool) {
+        if outputReady && (microphone || !allowed) {
+            return
         }
-        engine.attach(player)
-        engine.connect(player, to: engine.mainMixerNode, format: playFormat)
-        engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
-            self?.report(level: rms(firstChannel(buffer)), output: true)
-        }
-        tap()
-        engine.prepare()
-        observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine,
-                                                          queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.devicesChanged()
+        build(microphone: allowed, voiceProcessing: allowed && echoWanted)
+        if observer == nil {
+            observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
+                                                              object: engine, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.devicesChanged()
+                }
             }
+        }
+        if playing {
+            startEngine()
         }
     }
 
     /// Whether to send what the microphone hears (the conversation takes turns now, and the owner hasn't muted it).
     /// The engine runs while that's so or something plays, and stops three seconds after neither is.
     func set(capture: Bool) {
-        guard configured else { return }
+        guard outputReady else { return }
+        let listening = capture && microphone
         queue.async { [weak self] in
-            self?.capturing = capture
+            self?.capturing = listening
         }
-        if capture || playing {
+        if listening || playing {
             idleSince = nil
             startEngine()
         } else if engine.isRunning {
@@ -126,14 +124,17 @@ final class AudioIO {
     /// Play one sentence: Qwen's voice as WAV, or, without it, the Mac's own voice, through the same engine so its
     /// echo is taken out too. `onPlayed` hears its number once it has played.
     func play(_ sentence: Sentence) {
-        guard configured else {
-            finish(sentence.id, generation)
-            return
+        if !outputReady {
+            configure(microphone: false)
         }
         startEngine()
         if let wav = sentence.wav, let clip = WAV.read(wav), let buffer = buffer(clip.samples, rate: clip.rate) {
+            let length = String(format: "%.1f s at %.0f Hz", clip.seconds, clip.rate)
+            AppLog.shared.write("audio: playing sentence \(sentence.id) (Qwen's voice, \(length))")
             schedule(buffer, id: sentence.id)
         } else {
+            let why = sentence.wav == nil ? "no audio came with it" : "its audio couldn't be read"
+            AppLog.shared.write("audio: sentence \(sentence.id) in the Mac's voice (\(why))")
             speakWithTheMacsVoice(sentence)
         }
     }
@@ -145,13 +146,69 @@ final class AudioIO {
         speech.stopSpeaking(at: .immediate)
         let stopped = pending
         pending = []
+        if !stopped.isEmpty {
+            AppLog.shared.write("audio: stopped (\(stopped.count) sentence(s) cut short)")
+        }
         for id in stopped {
             reportPlayed(id)
         }
     }
 
     // Inside ---------------------------------------------------------------------------------------------------
-    private func tap() {
+    /// Build the graph in the order verified on the owner's Mac (December 22, 2026): voice processing first, set
+    /// only while the engine is stopped; then the player and the output's tap; then the microphone's tap.
+    private func build(microphone allowed: Bool, voiceProcessing: Bool) {
+        if engine.isRunning {
+            engine.stop()
+        }
+        if outputReady {
+            engine.mainMixerNode.removeTap(onBus: 0)
+            engine.disconnectNodeOutput(player)
+            engine.detach(player)
+            outputReady = false
+        }
+        if tapped {
+            engine.inputNode.removeTap(onBus: 0)
+            tapped = false
+        }
+        microphone = allowed
+        echoCancelled = false
+        if allowed {
+            let input = engine.inputNode
+            do {
+                try input.setVoiceProcessingEnabled(voiceProcessing)
+                if voiceProcessing {
+                    echoCancelled = true
+                    input.isVoiceProcessingAGCEnabled = false
+                    input.voiceProcessingOtherAudioDuckingConfiguration =
+                        AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false,
+                                                                            duckingLevel: .min)
+                }
+            } catch {
+                problem = "Echo cancellation isn't available with these speakers and microphone, so Qwen may hear "
+                    + "itself; headphones help."
+                AppLog.shared.write("audio: no echo cancellation (\(error.localizedDescription))")
+            }
+        }
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: playFormat)
+        engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+            self?.report(level: rms(firstChannel(buffer)), output: true)
+        }
+        outputReady = true
+        if allowed {
+            tapped = tap()
+        }
+        engine.prepare()
+        builtAt = Date()
+        let output = engine.outputNode.outputFormat(forBus: 0)
+        let rate = Int(output.sampleRate)
+        AppLog.shared.write("audio: speakers ready (\(rate) Hz, \(output.channelCount) channel(s)); microphone "
+                            + (allowed ? "on" : "off") + ", echo cancellation " + (echoCancelled ? "on" : "off"))
+    }
+
+    /// The microphone's tap; false when the Mac has no microphone Qwen can use.
+    private func tap() -> Bool {
         let input = engine.inputNode
         let rate = input.outputFormat(forBus: 0).sampleRate
         queue.sync {
@@ -164,7 +221,8 @@ final class AudioIO {
         }
         guard rate > 0 else {
             problem = "The Mac has no microphone Qwen can use; check System Settings > Sound > Input."
-            return
+            AppLog.shared.write("audio: no microphone input")
+            return false
         }
         input.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] buffer, _ in
             let samples = firstChannel(buffer)
@@ -172,6 +230,7 @@ final class AudioIO {
                 self?.captured(samples)
             }
         }
+        return true
     }
 
     private func captured(_ samples: [Float]) {
@@ -188,20 +247,46 @@ final class AudioIO {
     }
 
     private func startEngine() {
-        guard configured, !engine.isRunning else { return }
+        guard outputReady, !engine.isRunning else { return }
         do {
             try engine.start()
+            AppLog.shared.write("audio: started")
         } catch {
-            problem = "The microphone and speakers couldn't start (\(error.localizedDescription))."
+            AppLog.shared.write("audio: couldn't start (\(error.localizedDescription))")
+            if echoCancelled {
+                // Voice processing can refuse some speakers: speak without it rather than not at all.
+                build(microphone: microphone, voiceProcessing: false)
+                do {
+                    try engine.start()
+                    AppLog.shared.write("audio: started without echo cancellation")
+                    problem = "Echo cancellation didn't start with these speakers, so Qwen may hear itself; "
+                        + "headphones help."
+                    notify()
+                    return
+                } catch {
+                    AppLog.shared.write("audio: couldn't start without echo cancellation either "
+                                        + "(\(error.localizedDescription))")
+                }
+            }
+            problem = "The speakers couldn't start (\(error.localizedDescription))."
             notify()
         }
     }
 
     private func devicesChanged() {
-        // A device came or went: the engine stopped, and the microphone's format may be new. Tap it again; the
-        // stream reconnects with a new hello when the format changed (`onChanged`).
-        engine.inputNode.removeTap(onBus: 0)
-        tap()
+        // A device came or went: the engine stopped, and the formats may be new. Tap the microphone again and
+        // reconnect the player; the stream reconnects with a new hello when the format changed (`onChanged`).
+        // Changes in the second after a build are the build's own, and are left alone.
+        guard Date().timeIntervalSince(builtAt) > 1 else { return }
+        AppLog.shared.write("audio: the devices changed")
+        if tapped {
+            engine.inputNode.removeTap(onBus: 0)
+            tapped = tap()
+        }
+        engine.connect(player, to: engine.mainMixerNode, format: playFormat)
+        if playing {
+            startEngine()
+        }
         notify()
     }
 
@@ -228,6 +313,7 @@ final class AudioIO {
 
     private func schedule(_ buffer: AVAudioPCMBuffer, id: Int) {
         guard engine.isRunning else {
+            AppLog.shared.write("audio: sentence \(id) not played: the speakers aren't running")
             reportPlayed(id)
             return
         }
@@ -263,21 +349,30 @@ final class AudioIO {
                 if sampleRate > 0, let buffer = self.buffer(samples, rate: sampleRate) {
                     self.schedule(buffer, id: sentence.id)
                 } else {
+                    AppLog.shared.write("audio: sentence \(sentence.id) not played: the Mac's voice made no sound")
                     self.reportPlayed(sentence.id)
                 }
             }
         }
-        // If the Mac's voice never finishes (no voice installed), the core still hears that it was played.
+        // If the Mac's voice never finishes (no voice installed), the core still hears that it's over.
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
             Task { @MainActor in
-                self?.finish(sentence.id, current)
+                self?.giveUp(sentence.id, current)
             }
         }
     }
 
     private func finish(_ id: Int, _ forGeneration: Int) {
-        guard forGeneration == generation, pending.contains(id) || !configured else { return }
+        guard forGeneration == generation, pending.contains(id) else { return }
         pending.remove(id)
+        AppLog.shared.write("audio: played sentence \(id)")
+        reportPlayed(id)
+    }
+
+    private func giveUp(_ id: Int, _ forGeneration: Int) {
+        guard forGeneration == generation, pending.contains(id) else { return }
+        pending.remove(id)
+        AppLog.shared.write("audio: sentence \(id) not played: the Mac's voice didn't finish within 30 seconds")
         reportPlayed(id)
     }
 
@@ -338,6 +433,7 @@ final class StreamSession {
         connecting = true
         task.resume()
         let hello = audio.hello
+        AppLog.shared.write("stream: connecting (\(hello.rate) Hz \(hello.format))")
         helloSent = hello
         task.send(.string(StreamMessages.hello(rate: hello.rate, format: hello.format, channels: hello.channels))) {
             _ in
@@ -380,7 +476,8 @@ final class StreamSession {
             Task { @MainActor in
                 guard let self = self, self.socket === task else { return }
                 switch result {
-                case .failure:
+                case .failure(let error):
+                    AppLog.shared.write("stream: closed (\(error.localizedDescription))")
                     self.disconnect()
                     self.onClosed?()
                 case .success(let message):
@@ -399,6 +496,7 @@ final class StreamSession {
                 connected = true
                 connecting = false
                 audio.sink.attach(socket)
+                AppLog.shared.write("stream: connected")
             }
             if case .stop = event {
                 audio.stopPlayback()

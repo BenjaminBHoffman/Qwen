@@ -38,9 +38,11 @@ from ..noca.cli import Noca
 from ..noca.targets import Targets
 from ..personas import PersonaError, Personas
 from ..plugins.registry import Plugins
+from ..rules import Facts, Rules
 from ..voice.neural import NeuralKokoro, NeuralTranscriber, SpeakerEmbedder, SpeechServer
 from ..voice.tts import VoiceDesigner
 from ..voice.turn import SmartTurn
+from ..voice.address import Addressing
 from ..voice.voiceid import VoiceID
 from ..work.events import EventFeed
 from ..work.gate import Gate
@@ -88,13 +90,15 @@ class Core:
         self.events = EventFeed()
         self.announcer = self.events
         self.gate = Gate(self.store, self.events, lambda: self.settings.noca.mac_approval)
+        self.rules = Rules(self.home.rules_file)
+        self.facts = Facts(self.home.memory_file)
         self.noca = noca or Noca()
         self.targets = Targets(lambda: self.settings, self.home.noca_state, noca=self.noca)
         work = self.settings.work
         self.orchestrator = Orchestrator(self.client, self.store, self.gate, self.events,
                                          max_milestones=work.max_milestones, review_rounds=work.review_rounds,
                                          coder_turns=work.coder_turns, command_timeout=work.command_timeout,
-                                         search=self._search, deliver=self._deliver)
+                                         search=self._search, deliver=self._deliver, rules=self.rules.texts)
         self.runner = Runner(self.store, self.events, self.orchestrator, self.workspace_for,
                              on_battery=lambda: bool(power.on_battery()),
                              work_on_battery=lambda: self.settings.lifecycle.work_on_battery,
@@ -107,7 +111,7 @@ class Core:
         self.lifecycle = Lifecycle(lambda: self.settings)
         self.brain = Brain(self.client, store=self.store, runner=self.runner, gate=self.gate,
                            personas=self.personas, settings=lambda: self.settings, persona_changed=self.use_persona,
-                           devices=self.devices_text, plugins=self.plugins, memory_file=self.home.memory_file,
+                           devices=self.devices_text, plugins=self.plugins, rules=self.rules, facts=self.facts,
                            brain_ready=lambda: self.scheduler.status()["roles"]["brain"]["state"] == "loaded")
         self.speech_server = SpeechServer(self.settings.voice.speech_server_port, self.home.log("speech-server"))
         self.transcriber = self._transcriber() if transcriber == "auto" else transcriber
@@ -120,6 +124,9 @@ class Core:
         self.brain.voice_check = self.voice_check
         self.streams = 0
         self._speaking_until = 0.0
+        self._persona_name, self._listened_at = "", -1e9
+        self._addressing_key: tuple[str, ...] = ()
+        self._addressing = Addressing()
         self.lifecycle.on_change(self._presence_changed)
         self.use_persona(self.settings.persona, save=False)
 
@@ -132,6 +139,14 @@ class Core:
         for engine in (self.transcriber, self.speaker):
             if engine is not None:
                 engine.start()
+        if self.settings.noca.workbench_vm:  # Colima, for NOCA's sandboxes, from the start (after a restart too)
+            threading.Thread(target=self._docker, name="colima", daemon=True).start()
+
+    def _docker(self) -> None:
+        try:
+            self.targets.docker_ready()
+        except Exception as exc:
+            log.warning("Colima isn't running, so NOCA's sandboxes can't run yet: %s", exc)
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -148,11 +163,36 @@ class Core:
     # The audio stream's hooks -----------------------------------------------------------------------------------
     def converse_stream(self, text: str, *, spoken: bool = True, device: str | None = None,
                         recognized_ms: float | None = None, cancel: threading.Event | None = None,
-                        audio: bytes = b"") -> Iterator[dict[str, Any]]:
-        self.lifecycle.touch()
-        yield from self.brain.converse_stream(text, spoken=spoken, device=device, recognized_ms=recognized_ms,
-                                              cancel=cancel, audio=audio)
-        self.lifecycle.touch()
+                        audio: bytes = b"", follow_up: bool = False) -> Iterator[dict[str, Any]]:
+        if not follow_up:  # a follow-up keeps Qwen awake only if it turns out to be for Qwen
+            self.lifecycle.touch()
+        silent = False
+        for event in self.brain.converse_stream(text, spoken=spoken, device=device, recognized_ms=recognized_ms,
+                                                cancel=cancel, audio=audio, follow_up=follow_up):
+            silent = silent or event["type"] == "silent"
+            yield event
+        if not silent:
+            self.lifecycle.touch()
+
+    # Who Qwen answers (decision 28) -----------------------------------------------------------------------------
+    @property
+    def addressing(self) -> Addressing:
+        """Qwen's names as recognition spells them (voice.name_sounds_like), the name in qwen.yaml, and the active
+        persona's."""
+        names = (*self.settings.voice.name_sounds_like, self.settings.name, self._persona_name)
+        if names != self._addressing_key:
+            self._addressing_key, self._addressing = names, Addressing(names)
+        return self._addressing
+
+    def listening(self) -> None:
+        """Say "I'm listening." and open the conversation: once, though the wake phrase and the stream both heard
+        it."""
+        now = time.monotonic()
+        if now - self._listened_at < 4.0:
+            return
+        self._listened_at = now
+        self.lifecycle.wake()
+        self.events.add("listen", "I'm listening.", speak=True, listen=float(self.settings.voice.follow_up_seconds))
 
     # Smart Turn and voice ID ------------------------------------------------------------------------------------
     @property
@@ -215,6 +255,7 @@ class Core:
             clip = persona.clip_path(self.home)
             self.speaker.use(voice=persona.voice.builtin, recording=clip if clip and clip.exists() else None,
                              transcript=persona.voice.transcript)
+        self._persona_name = persona.name
         if save and persona.slug != self.settings.persona:
             self.settings = settings_module.update(self.home, {"persona": persona.slug})
 

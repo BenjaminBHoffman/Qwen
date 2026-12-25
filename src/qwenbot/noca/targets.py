@@ -28,6 +28,7 @@ import shlex
 import shutil
 import tarfile
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -56,6 +57,7 @@ class Targets:
                  clock: Callable[[], float] = time.monotonic) -> None:
         self._settings, self.state_file, self._run = settings, state_file, runner
         self._noca, self._sleep, self._clock = noca, sleep, clock
+        self._docker = threading.Lock()
 
     @property
     def noca(self) -> Noca:
@@ -126,8 +128,21 @@ class Targets:
         return name
 
     # Ready ------------------------------------------------------------------------------------------------------
+    def docker_ready(self) -> None:
+        """Colima running, since NOCA's gateway and sandboxes run on its Docker; started if it isn't. Homebrew's login
+        service for it can fail (launchctl's error 5, seen live), so Qwen starts it itself, after a restart too."""
+        colima = which("colima") or "colima"
+        with self._docker:
+            if self._run([colima, "status"], timeout=30).ok:
+                return
+            log.info("Starting Colima for NOCA's sandboxes.")
+            started = self._run([colima, "start"], timeout=600)
+            if not started.ok and not self._run([colima, "status"], timeout=30).ok:
+                raise TargetError(f"Colima (Docker for NOCA's sandboxes) didn't start: {started.last_line()}")
+
     def ready(self, name: str, *, vm: bool = True) -> None:
         """``name`` running (when it's a VM) with NOCA's services up; raises ``TargetError`` saying what isn't."""
+        self.docker_ready()
         if vm and self.vm_info(name).get("state") != "running":
             done = self.multipass("start", name, timeout=600)
             if not done.ok:

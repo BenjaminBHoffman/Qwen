@@ -36,6 +36,9 @@ def main(argv: list[str] | None = None, *, out: Out = print) -> int:
 
     commands.add_parser("serve", help="Run Qwen's core (the Mac app does this for you).")
     commands.add_parser("doctor", help="Check that everything Qwen needs is in place.")
+    selftest = commands.add_parser("selftest", help="Use each part of Qwen once, end to end, and report (a few "
+                                                    "minutes; the Qwen app must be open).")
+    selftest.add_argument("--quick", action="store_true", help="skip loading the models and the long command")
     models = commands.add_parser("models", help="Download the model cores, or see their status.")
     models_sub = models.add_subparsers(dest="models_command", required=True)
     download = models_sub.add_parser("download", help="Download a core's files (resumes if interrupted).")
@@ -79,8 +82,8 @@ def main(argv: list[str] | None = None, *, out: Out = print) -> int:
                         format="%(asctime)s %(name)s: %(message)s")
     home = Home().ensure()
     try:
-        handler = {"serve": _serve, "doctor": _doctor, "models": _models, "noca": _noca, "wakeword": _wakeword,
-                   "prepare": _prepare,
+        handler = {"serve": _serve, "doctor": _doctor, "selftest": _selftest, "models": _models, "noca": _noca,
+                   "wakeword": _wakeword, "prepare": _prepare,
                    "import-old": _import_old, "say": _say, "project": _project, "coders": _coders}[args.command]
         return handler(home, args, out)
     except settings_module.SettingsError as exc:
@@ -121,6 +124,16 @@ def _doctor(home: Home, args: argparse.Namespace, out: Out) -> int:
     text, failures = report(checks(home))
     out(text)
     return 1 if failures else 0
+
+
+def _selftest(home: Home, args: argparse.Namespace, out: Out) -> int:
+    from .selftest import SelfTest
+
+    def say(line: str) -> None:  # flushed, so progress shows at once even through a pipe
+        out(line)
+        sys.stdout.flush()
+
+    return 1 if SelfTest(home, out=say, quick=args.quick).run() else 0
 
 
 # models -----------------------------------------------------------------------------------------------------------

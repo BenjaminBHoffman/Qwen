@@ -7,6 +7,7 @@ import SwiftUI
 
 enum Tab: String, CaseIterable {
     case home = "Home"
+    case rules = "Rules"
     case plugins = "Plugins"
     case devices = "Devices"
     case personas = "Personas"
@@ -14,6 +15,7 @@ enum Tab: String, CaseIterable {
     var symbol: String {
         switch self {
         case .home: return "circle.circle"
+        case .rules: return "checklist"
         case .plugins: return "puzzlepiece.extension"
         case .devices: return "laptopcomputer.and.iphone"
         case .personas: return "person.2.wave.2"
@@ -37,6 +39,7 @@ final class AppModel: ObservableObject {
     @Published var devices: DevicesInfo?
     @Published var pairing: PairingCode?
     @Published var voiceID: VoiceIDStatus?
+    @Published var rules: RulesInfo?
     @Published var busy = false
 
     var onLayoutChange: (() -> Void)?
@@ -68,21 +71,11 @@ final class AppModel: ObservableObject {
 
     // Lifecycle ----------------------------------------------------------------------------------------------------
     func start() {
+        AppLog.shared.start(home: paths.home)
+        AppLog.shared.write("app: started")
         notifications.onDecision = { [weak self] id, approved in self?.decide(id, approved: approved) }
         notifications.start()
         startChildren()
-        AVCaptureDevice.requestAccess(for: .audio) { granted in
-            Task { @MainActor in
-                self.micAllowed = granted
-                if granted {
-                    self.audio.configure()
-                    self.problem = self.audio.problem
-                } else {
-                    self.problem = "Qwen can't hear you: allow the microphone in System Settings > Privacy & "
-                        + "Security > Microphone. You can still type."
-                }
-            }
-        }
         audio.onPlayed = { [weak self] id in self?.stream.played(id) }
         audio.onLevel = { [weak self] value, output in
             guard let self = self, output == self.audio.playing else { return }
@@ -91,11 +84,53 @@ final class AppModel: ObservableObject {
         audio.onChanged = { [weak self] in
             guard let self = self else { return }
             if self.stream.helloIsStale { self.stream.disconnect() }
+            if !self.audio.problem.isEmpty { self.problem = self.audio.problem }
         }
         stream.onEvent = { [weak self] event in self?.take(event) }
         stream.onClosed = { [weak self] in self?.streamState = "" }
+        startAudio()
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.tick() }
+        }
+    }
+
+    /// The speakers at once, so Qwen speaks whether or not the microphone is allowed; the microphone once it is.
+    private func startAudio() {
+        audio.echoWanted = UserDefaults.standard.object(forKey: "echoCancellation") as? Bool ?? true
+        if !audio.echoWanted {
+            AppLog.shared.write("audio: echo cancellation is turned off in the app's settings")
+        }
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        AppLog.shared.write("audio: the microphone is " + Self.describe(status))
+        guard status != .authorized else {
+            micAllowed = true
+            audio.configure(microphone: true)
+            if !audio.problem.isEmpty { problem = audio.problem }
+            return
+        }
+        audio.configure(microphone: false)
+        AVCaptureDevice.requestAccess(for: .audio) { granted in
+            Task { @MainActor in
+                AppLog.shared.write("audio: the microphone was " + (granted ? "allowed" : "not allowed"))
+                self.micAllowed = granted
+                if granted {
+                    self.audio.configure(microphone: true)
+                    self.problem = self.audio.problem
+                } else {
+                    self.problem = "Qwen can't hear you: allow the microphone in System Settings > Privacy & "
+                        + "Security > Microphone. You can still type, and Qwen still speaks."
+                }
+            }
+        }
+    }
+
+    private static func describe(_ status: AVAuthorizationStatus) -> String {
+        switch status {
+        case .authorized: return "allowed"
+        case .notDetermined: return "not asked yet"
+        case .denied: return "not allowed (System Settings > Privacy & Security > Microphone)"
+        case .restricted: return "restricted"
+        @unknown default: return "in an unknown state"
         }
     }
 
@@ -135,8 +170,9 @@ final class AppModel: ObservableObject {
             if !stream.connected && !stream.connecting, let address = try? client.address() {
                 stream.connect(to: address)
             }
-            let listening = ["listening", "hearing", "thinking", "speaking"].contains(streamState)
-            audio.set(capture: micAllowed && stream.connected && (fresh.presence == "awake" || listening))
+            // Always listening while the stream is up: the core answers only its name, an open conversation, and
+            // its own updates, and drops the rest unheard (voice/address.py).
+            audio.set(capture: micAllowed && stream.connected)
             if !problem.isEmpty && problem.hasPrefix("Qwen's core") { problem = "" }
         } catch CoreError.notRunning {
             summary = nil
@@ -220,8 +256,32 @@ final class AppModel: ObservableObject {
                 self.devices = try await self.client.get("/api/devices")
                 self.voiceID = try await self.client.get("/api/voiceid")
             case .personas: self.personas = try await self.client.get("/api/personas")
+            case .rules: self.rules = try await self.client.get("/api/rules")
             case .home: break
             }
+        }
+    }
+
+    func addRule(_ text: String, appliesTo: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        act {
+            _ = try await self.client.post("/api/rules", ["text": trimmed, "applies_to": appliesTo], as: Ignored.self)
+            self.rules = try await self.client.get("/api/rules")
+        }
+    }
+
+    func removeRule(_ id: String) {
+        act {
+            _ = try await self.client.post("/api/rules/\(id)/delete", as: Ignored.self)
+            self.rules = try await self.client.get("/api/rules")
+        }
+    }
+
+    func forgetFact(_ fact: String) {
+        act {
+            _ = try await self.client.post("/api/memory/forget", ["fact": fact], as: Ignored.self)
+            self.rules = try await self.client.get("/api/rules")
         }
     }
 

@@ -19,7 +19,7 @@ import json
 import logging
 import shlex
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -82,9 +82,10 @@ class Coder:
     context_chars = 160_000
 
     def __init__(self, client: Client, log_step: Callable[[str, str, str], None], *, turns: int = 60,
-                 command_timeout: int = 300, role: str = "coder") -> None:
+                 command_timeout: int = 300, role: str = "coder", rules: Sequence[str] = ()) -> None:
         self.client, self.log_step = client, log_step
         self.turns, self.command_timeout, self.role = turns, command_timeout, role
+        self.system = prompts.with_rules(prompts.CODER, list(rules), prompts.PROJECT_RULES)
 
     def attempt(self, workspace: WorkspaceLike, *, project: str, design: str, milestone: dict[str, Any],
                 feedback: str = "", done_before: str = "", stop: threading.Event | None = None) -> Attempt:
@@ -97,7 +98,7 @@ class Coder:
                 + (f"\nReviewer feedback on your previous attempt, address all of it:\n{feedback}\n"
                    if feedback else "")
                 + "\nStart by looking at what's in the project folder.")
-        messages: list[dict[str, Any]] = [{"role": "system", "content": prompts.CODER},
+        messages: list[dict[str, Any]] = [{"role": "system", "content": self.system},
                                           {"role": "user", "content": task}]
         idle = 0
         for turn in range(1, self.turns + 1):

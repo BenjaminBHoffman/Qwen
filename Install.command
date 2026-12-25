@@ -56,12 +56,15 @@ if ! is_done models && [ "$FREE_GB" -lt 90 ]; then
   fail "Qwen needs about 90 GB free (the models are about 60 GB, the workbench VM and containers the rest)."
 fi
 
-# Your password, once: Homebrew and Multipass need it. It's kept fresh until the installer ends.
-step "Your password, for Homebrew and Multipass"
-sudo -v || fail "The installer needs an administrator's password."
-( while true; do sudo -n true 2>/dev/null; sleep 50; kill -0 "$$" 2>/dev/null || exit; done ) &
-KEEPALIVE=$!
-trap 'kill "$KEEPALIVE" 2>/dev/null' EXIT
+# Your password, once, and only when a step needs it: installing Homebrew, and the Multipass and Tailscale
+# installers. It's kept fresh until the installer ends.
+if [ ! -x /opt/homebrew/bin/brew ] || ! is_done tools; then
+  step "Your password, for Homebrew and Multipass"
+  sudo -v || fail "The installer needs an administrator's password."
+  ( while true; do sudo -n true 2>/dev/null; sleep 50; kill -0 "$$" 2>/dev/null || exit; done ) &
+  KEEPALIVE=$!
+  trap 'kill "$KEEPALIVE" 2>/dev/null' EXIT
+fi
 
 # The old assistant ------------------------------------------------------------------------------------------------
 if ! is_done retire-old; then
@@ -166,7 +169,7 @@ step "Starting Colima, the Linux VM that runs NOCA's sandboxes"
 if ! colima status >/dev/null 2>&1; then
   colima start --cpu 2 --memory 3 --disk 40 || fail "Colima didn't start."
 fi
-brew services start colima >/dev/null 2>&1 || note "Colima won't start by itself at login; run \`colima start\`."
+note "Qwen starts Colima itself whenever NOCA needs it, after a restart too."
 export DOCKER_HOST="unix://$HOME/.colima/default/docker.sock"
 docker info >/dev/null 2>&1 || fail "Docker isn't answering on Colima's socket."
 
@@ -237,17 +240,33 @@ if ! is_done wakeword; then
     || note "The wake phrase isn't trained yet; tap the orb to talk, and run \`qwenbot wakeword train\` later."
 fi
 
-# 13. Check and open ------------------------------------------------------------------------------------------------
+# 13. Open and check -----------------------------------------------------------------------------------------------
+# The app runs Qwen's core, so it opens first and the check waits for the core: otherwise the check always reported
+# the core as not running.
+step "Opening Qwen"
+open "$HOME/Applications/Qwen.app" || note "Open Qwen from ~/Applications."
+core_up=""
+for _ in $(seq 1 45); do
+  port="$(cat "$QWEN_HOME/data/port" 2>/dev/null || true)"
+  if [ -n "$port" ] && curl -fsS -m 2 "http://127.0.0.1:$port/api/health" >/dev/null 2>&1; then
+    core_up=1
+    break
+  fi
+  sleep 2
+done
+[ -n "$core_up" ] && note "Qwen's core is running." || note "Qwen's core hasn't answered yet; it may still be starting."
+
 step "Checking everything"
 "$QWEN" doctor || true
 
-printf "\n%sQwen is installed.%s Opening it now.\n" "$BOLD" "$RESET"
+printf "\n%sQwen is installed and open.%s\n" "$BOLD" "$RESET"
 cat <<'EOF_NOTES'
 
   - macOS will ask to let Qwen use the microphone: allow it, so you can talk to it.
   - It may ask to send notifications: allow it, so you hear about approvals and finished work.
   - Qwen builds projects in the workbench VM. It touches your Mac only with your approval.
   - To talk from your phone: open Tailscale on the Mac and sign in, then use the Devices tab.
-  - Problems? Run `qwenbot doctor`, and see ~/qwen-home/app/docs/HANDOFF.md.
+  - Start what you say to Qwen with its name ("Qwen, what's on today?"); after it answers, carry on without it
+    for a few seconds. It ignores everything else in the room.
+  - To check every part end to end: `qwenbot selftest`. Problems? `qwenbot doctor`, and ~/qwen-home/app/docs/HANDOFF.md.
 EOF_NOTES
-open "$HOME/Applications/Qwen.app" || note "Open Qwen from ~/Applications."

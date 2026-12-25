@@ -9,19 +9,19 @@ struct DevicesView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Talk to Qwen from").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+            SectionTitle("Talk to Qwen from")
             if let devices = model.devices {
                 Toggle("Remote access over Tailscale", isOn: Binding(get: { devices.remoteEnabled },
                                                                     set: { model.setRemote($0) }))
                 if !devices.tailscale.problem.isEmpty {
-                    Text(devices.tailscale.problem).font(.caption).foregroundStyle(.orange)
+                    Text(devices.tailscale.problem).font(.caption).foregroundStyle(Theme.ember)
                 } else if devices.remoteEnabled {
                     Text("On your phone or PC, open \(devices.address)").font(.caption).textSelection(.enabled)
                 }
                 if devices.remoteEnabled {
                     Button("Pair a device") { model.pair() }
                     if let pairing = model.pairing {
-                        Card(tint: .blue) {
+                        Card(tint: Theme.amber) {
                             Text(pairing.code).font(.system(.title2, design: .monospaced).weight(.semibold))
                             Text("Enter it on the device within \(pairing.minutes) minutes.").font(.caption)
                         }
@@ -32,7 +32,7 @@ struct DevicesView: View {
                         Image(systemName: device.kind == "bearer" ? "key" : "iphone")
                         VStack(alignment: .leading) {
                             Text(device.name).font(.callout)
-                            Text("Last seen \(device.lastSeen ?? "never")").font(.caption2).foregroundStyle(.secondary)
+                            Text("Last seen \(device.lastSeen ?? "never")").font(.caption2).foregroundStyle(Theme.dim)
                         }
                         Spacer()
                         Button("Remove", role: .destructive) { model.removeDevice(device.name) }.controlSize(.small)
@@ -41,12 +41,12 @@ struct DevicesView: View {
                 Divider()
                 VoiceIDCard(model: model)
                 Divider()
-                Text("Qwen works on").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                SectionTitle("Qwen works on")
                 ForEach(devices.targets) { target in
                     TargetRow(model: model, target: target)
                 }
             } else {
-                Text("Loading...").foregroundStyle(.secondary)
+                Text("Loading...").foregroundStyle(Theme.dim)
             }
         }
         .onAppear { model.refresh(.devices) }
@@ -63,16 +63,16 @@ struct VoiceIDCard: View {
         + "If something touches my Mac, it asks me first, and I answer in my own voice."
 
     var body: some View {
-        Card(tint: .green) {
+        Card(tint: Theme.gold) {
             HStack {
                 Image(systemName: "waveform.badge.checkmark")
                 Text("Your voice").font(.headline)
                 Spacer()
                 Text(model.voiceID?.enrolled == true ? "Voice ID on" : "Voice ID off").font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Theme.dim)
             }
             Text("With voice ID on, approving by voice works only in your voice. Buttons in the app still work.")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(Theme.dim)
             if recorder.recording {
                 Text("Read aloud (\(recorder.secondsLeft)s): \(Self.passage)").font(.callout)
             }
@@ -87,7 +87,7 @@ struct VoiceIDCard: View {
             }
             .controlSize(.small)
             if !recorder.problem.isEmpty {
-                Text(recorder.problem).font(.caption2).foregroundStyle(.orange)
+                Text(recorder.problem).font(.caption2).foregroundStyle(Theme.ember)
             }
         }
     }
@@ -98,18 +98,18 @@ struct TargetRow: View {
     let target: TargetInfo
 
     var body: some View {
-        Card(tint: target.kind == "mac" ? .orange : .teal) {
+        Card(tint: target.kind == "mac" ? Theme.ember : Theme.amber) {
             HStack {
                 Image(systemName: target.kind == "mac" ? "desktopcomputer" : "shippingbox")
                 Text(target.name).font(.headline)
                 Spacer()
-                Text(target.state).font(.caption).foregroundStyle(.secondary)
+                Text(target.state).font(.caption).foregroundStyle(Theme.dim)
             }
             if let detail = target.detail {
-                Text(detail).font(.caption).foregroundStyle(.secondary)
+                Text(detail).font(.caption).foregroundStyle(Theme.dim)
             }
             if let problem = target.problem, !problem.isEmpty {
-                Text(problem).font(.caption2).foregroundStyle(.orange)
+                Text(problem).font(.caption2).foregroundStyle(Theme.ember)
             }
             if target.kind == "workbench" {
                 HStack {

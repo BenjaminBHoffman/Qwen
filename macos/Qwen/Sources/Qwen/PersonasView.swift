@@ -21,11 +21,11 @@ struct PersonasView: View {
                 ForEach(list.personas) { persona in
                     HStack {
                         Image(systemName: persona.slug == list.active ? "largecircle.fill.circle" : "circle")
-                            .foregroundStyle(persona.slug == list.active ? Color.accentColor : Color.secondary)
+                            .foregroundStyle(persona.slug == list.active ? Theme.amber : Theme.dim)
                         VStack(alignment: .leading) {
                             Text(persona.name).font(.callout.weight(.medium))
                             Text(persona.voice.hasClip == true ? "Cloned voice" : "Voice: \(persona.voice.builtin)")
-                                .font(.caption2).foregroundStyle(.secondary)
+                                .font(.caption2).foregroundStyle(Theme.dim)
                         }
                         Spacer()
                         if persona.slug != list.active {
@@ -39,7 +39,7 @@ struct PersonasView: View {
                     editor(list)
                 }
             } else {
-                Text("Loading...").foregroundStyle(.secondary)
+                Text("Loading...").foregroundStyle(Theme.dim)
             }
         }
         .onAppear { model.refresh(.personas) }
@@ -47,14 +47,16 @@ struct PersonasView: View {
 
     @ViewBuilder
     private func editor(_ list: PersonaList) -> some View {
-        Card(tint: .purple) {
+        Card(tint: Theme.amber) {
             Text(form.creating ? "New persona" : "Edit \(form.name)").font(.headline)
-            TextField("Name", text: $form.name).textFieldStyle(.roundedBorder)
-            Text("Personality").font(.caption).foregroundStyle(.secondary)
+            TextField("Name", text: $form.name).hudField()
+            Text("Personality").font(.caption).foregroundStyle(Theme.dim)
             TextEditor(text: $form.personality).frame(height: 70).font(.callout)
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary))
+                .scrollContentBackground(.hidden)
+                .background(Rectangle().fill(Color.black.opacity(0.45)))
+                .overlay(Rectangle().strokeBorder(Theme.line, lineWidth: 1))
             TextField("Reply style (for example: brief and dry)", text: $form.style)
-                .textFieldStyle(.roundedBorder)
+                .hudField()
             Picker("Built-in voice", selection: $form.builtin) {
                 ForEach(list.voices, id: \.self) { Text($0).tag($0) }
             }
@@ -82,11 +84,11 @@ struct PersonasView: View {
                 Divider()
                 Text("Voice to clone").font(.caption.weight(.semibold))
                 Text("Use your own voice, or the voice of someone who has agreed to it.")
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .font(.caption2).foregroundStyle(Theme.dim)
                 TextField("Who is speaking, and why you may use their voice", text: $form.rights)
-                    .textFieldStyle(.roundedBorder)
+                    .hudField()
                 TextField("What the clip says (helps the clone)", text: $form.transcript)
-                    .textFieldStyle(.roundedBorder)
+                    .hudField()
                 HStack {
                     Button("Upload a clip...") { chooseClip() }
                     Button(recorder.recording ? "Recording... \(recorder.secondsLeft)" : "Record 10 seconds") {
@@ -102,21 +104,21 @@ struct PersonasView: View {
                     Text("Read aloud: \(Self.passage)").font(.callout)
                 }
                 if form.rights.count < 8 {
-                    Text("Fill in who is speaking first.").font(.caption2).foregroundStyle(.secondary)
+                    Text("Fill in who is speaking first.").font(.caption2).foregroundStyle(Theme.dim)
                 }
                 Divider()
                 Text("Or describe a voice").font(.caption.weight(.semibold))
                 TextField("For example: a warm, low, unhurried voice with a slight smile", text: $form.describing)
-                    .textFieldStyle(.roundedBorder)
+                    .hudField()
                 Button("Design this voice") {
                     model.designVoice(form.selected, description: form.describing)
                 }
                 .controlSize(.small)
                 .disabled(form.describing.count < 8 || model.busy)
                 Text("Qwen makes a sample in that voice once (about half a minute) and keeps it as this persona's voice.")
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .font(.caption2).foregroundStyle(Theme.dim)
                 if !recorder.problem.isEmpty {
-                    Text(recorder.problem).font(.caption2).foregroundStyle(.orange)
+                    Text(recorder.problem).font(.caption2).foregroundStyle(Theme.ember)
                 }
             }
         }

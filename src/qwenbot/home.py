@@ -39,6 +39,7 @@ class Home:
         self.settings_file = self.config / "qwen.yaml"
         self.mcp_file = self.config / "mcp.yaml"
         self.memory_file = self.config / "memory.md"
+        self.rules_file = self.config / "rules.json"
         self.db = self.data / "qwen.db"
         self.devices = self.data / "devices.json"
         self.pairing = self.data / "pairing.json"

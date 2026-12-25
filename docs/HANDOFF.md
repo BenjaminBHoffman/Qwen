@@ -1,9 +1,14 @@
 # Checks on the Mac
 
-Everything here was built and tested in a sandbox without a Mac, a GPU, NOCA, or the models: the Python core has
-58 tests against stand-ins (fake llama-servers, a fake `noca`, scripted models), and the Swift app was written
-against Apple's documentation but has never been compiled. These are the checks that need your Mac, in order.
-When one fails, paste the error lines (and `qwenbot doctor`'s output) into the chat.
+Everything here was built and tested in a sandbox without a Mac, a GPU, NOCA, or the models: the Python core is
+tested against stand-ins (fake llama-servers, a fake `noca`, scripted models), including every answer the app
+decodes, checked against the app's own Models.swift. The Swift app first compiled on the owner's Mac in December
+2026. These are the checks that need your Mac, in order.
+
+Start with `qwenbot selftest`, with the app open. In a few minutes it loads both models, runs a command, a file,
+and a long command in the workbench through NOCA Lite as the coder does, copies a file out as delivery does, and
+checks what the app reads; where NOCA answers in a shape Qwen doesn't expect, it shows the answer. When anything
+fails, paste its output (and `qwenbot doctor`'s) into the chat.
 
 ## 1. The installer
 
@@ -56,17 +61,20 @@ When one fails, paste the error lines (and `qwenbot doctor`'s output) into the c
 
 ## 4. The app
 
-- [ ] `macos/Qwen/build.sh --install` compiles with the command line tools. Found on the first real build
-      (December 2026, macOS 27 SDK): SwiftUI's `@State` is now a macro whose plugin only Xcode has, so the app
-      uses no SwiftUI macros (a view keeps its state in an ObservableObject; `tests/test_swift_sources.py`
-      checks), and Processes.swift was missing `import QwenKit`. Paste any other compiler error: the rest of
-      the Swift has passed type checking but not yet the compiler's later checks.
+- [x] `macos/Qwen/build.sh --install` compiles with the command line tools (December 2026, macOS 27 SDK), after
+      two fixes: SwiftUI's `@State` is now a macro whose plugin only Xcode has, so the app uses no SwiftUI macros
+      (a view keeps its state in an ObservableObject; `tests/test_swift_sources.py` checks), and Processes.swift
+      was missing `import QwenKit`. The linker's "search path ... not found" warnings are harmless.
 - [ ] The panel appears in the bottom-right corner, floats over other windows on every Space, drags, and snaps to
       the nearest corner; the chevron opens the tabs.
 - [ ] The microphone prompt names Qwen; after allowing it, tapping the orb says "I'm listening." and listens.
+- [ ] Qwen is heard through the speakers, with the microphone allowed or not (`qwenbot selftest` plays a sample
+      without the app, then has the app speak; `~/qwen-home/data/logs/app.log` shows what the app's audio did).
+- [ ] The orb: a turning sphere of amber light with a swirling core, always moving, brighter and faster while Qwen
+      thinks or speaks, red-orange when something waits, still under Reduce Motion.
+- [ ] Rules: "From now on, call me Ben" appears in the Rules tab, and the next reply follows it; deleting it there
+      stops it.
 - [ ] Talking over Qwen stops it (echo cancellation through the speakers; headphones if not).
-- [ ] The orb's states: idle, listening, thinking, speaking (swelling with the voice), working, amber when
-      something waits. With Reduce Motion on, it only changes colour.
 - [ ] A notification with Approve and Decline appears when an approval goes unanswered for about 20 seconds.
 
 ## 5. Voice
@@ -81,6 +89,10 @@ When one fails, paste the error lines (and `qwenbot doctor`'s output) into the c
 - [ ] Voice design: "Describe a voice" in the Personas tab, then Hear.
 
 - [ ] `qwenbot wakeword train` finishes; "Qwen wake up" wakes it, and its own voice doesn't.
+- [ ] Who Qwen answers: "Qwen, what's the time?" is answered; a reply within a few seconds needs no name; talking to
+      someone else, the TV, and noises get nothing. If it misses "Qwen, ...", `grep "wasn't for Qwen"
+      ~/qwen-home/data/logs/app-core.log` shows how recognition spelled the first word; add that spelling to
+      `voice.name_sounds_like` in qwen.yaml.
 - [ ] Recording a 10-second clip in the Personas tab, then Hear: the cloned voice plays. Compare how quickly
       replies start against the built-in voice (the core's log has "first words after N ms").
 - [ ] Some built-in voice names come from memory (three were verified in the old project); Hear each in the picker.

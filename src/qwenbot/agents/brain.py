@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from ..models.client import ModelError
+from ..rules import Facts, RuleError, Rules
 from ..voice.converse import Sentences
 from . import prompts
 
@@ -54,6 +55,12 @@ TOOLS = [
                         "approves it before it runs.", {"project": S, "command": S}, ["project", "command"]),
     _tool("switch_persona", "Change who Qwen sounds like.", {"name": S}, ["name"]),
     _tool("remember", "Keep a fact the owner asked you to remember.", {"fact": S}, ["fact"]),
+    _tool("add_rule", "Save a rule the owner set for how you behave from now on, in their words. applies_to: "
+                      "conversation (how you talk), projects (how projects are built), or everything.",
+          {"rule": S, "applies_to": {"type": "string", "enum": ["conversation", "projects", "everything"]}},
+          ["rule"]),
+    _tool("list_rules", "The rules the owner has set, each with its id."),
+    _tool("remove_rule", "Remove a rule the owner no longer wants: its id, or words from it.", {"rule": S}, ["rule"]),
     _tool("devices", "The devices that can talk to Qwen and the machines it works on."),
 ]
 
@@ -64,11 +71,14 @@ class Brain:
     def __init__(self, client: Any, *, store: Any, runner: Any, gate: Any, personas: Any,
                  settings: Callable[[], Any], persona_changed: Callable[[str], None] | None = None,
                  devices: Callable[[], str] | None = None, plugins: Any = None, memory_file: Path | None = None,
+                 rules: Rules | None = None, facts: Facts | None = None,
                  brain_ready: Callable[[], bool] = lambda: True, now: Callable[[], datetime] = datetime.now) -> None:
         self.client, self.store, self.runner, self.gate = client, store, runner, gate
         self.personas, self._settings = personas, settings
         self._persona_changed, self._devices, self.plugins = persona_changed, devices, plugins
         self.memory_file, self._brain_ready, self._now = memory_file, brain_ready, now
+        self.rules = rules
+        self.facts = facts or (Facts(memory_file) if memory_file is not None else None)
         self._history: list[list[dict[str, Any]]] = []
         self._lock = threading.Lock()
         self._turn = threading.local()
@@ -81,27 +91,44 @@ class Brain:
     # The turn ---------------------------------------------------------------------------------------------------
     def converse_stream(self, text: str, *, spoken: bool = True, device: str | None = None,
                         recognized_ms: float | None = None, cancel: threading.Event | None = None,
-                        audio: bytes = b"") -> Iterator[dict[str, Any]]:
+                        audio: bytes = b"", follow_up: bool = False) -> Iterator[dict[str, Any]]:
+        """One turn. ``follow_up``: heard while the conversation was open, without Qwen's name; the brain answers
+        <silent> when it wasn't for Qwen, and then nothing is said and the turn isn't kept (decision 28)."""
         self._turn.spoken, self._turn.audio = spoken and device is None, audio
         began = time.monotonic()
         first: float | None = None
-        if not self._brain_ready():
+        if not follow_up and not self._brain_ready():
             yield {"type": "say", "text": "One moment, I'm waking up."}
-        user = {"role": "user", "content": text.strip()[:4000]}
+        said = text.strip()[:4000]
+        user = {"role": "user", "content": f"{prompts.FOLLOW_UP} {said}" if follow_up else said}
         exchange: list[dict[str, Any]] = [user]
         tools = TOOLS + (self.plugins.tools_for_brain() if self.plugins is not None else [])
+        silent = False
         try:
-            for _ in range(4):
+            for round_ in range(4):
                 messages = self._messages(exchange)
                 cut, reply = Sentences(), None
-                for kind, piece in self.client.stream("brain", messages, tools=tools, urgent=True,
-                                                      purpose="conversation", cancel=cancel):
+                opening = _Opening(follow_up and round_ == 0)
+                stream = self.client.stream("brain", messages, tools=tools, urgent=True, purpose="conversation",
+                                            cancel=cancel)
+                for kind, piece in stream:
                     if kind == "text":
+                        piece, silent = opening.feed(piece)
+                        if silent:
+                            break
                         for sentence in cut.feed(piece):
                             first = first or time.monotonic()
                             yield {"type": "say", "text": sentence}
                     elif kind == "reply":
                         reply = piece
+                if not silent:
+                    held, silent = opening.end()
+                    for sentence in [] if silent else cut.feed(held):
+                        first = first or time.monotonic()
+                        yield {"type": "say", "text": sentence}
+                if silent:
+                    getattr(stream, "close", lambda: None)()
+                    break
                 for sentence in cut.flush():
                     first = first or time.monotonic()
                     yield {"type": "say", "text": sentence}
@@ -113,8 +140,18 @@ class Brain:
                 for call in reply.tool_calls:
                     exchange.append({"role": "tool", "tool_call_id": call.id, "content": self._run_tool(call)})
         except ModelError as exc:
-            log.warning("The brain couldn't answer: %s", exc)
-            yield {"type": "say", "text": "Sorry, I can't think right now. " + _first_sentence(str(exc))}
+            if follow_up:  # it may not have been for Qwen at all: say nothing
+                log.warning("The brain couldn't consider a follow-up: %s", exc)
+                silent = True
+            else:
+                log.warning("The brain couldn't answer: %s", exc)
+                yield {"type": "say", "text": "Sorry, I can't think right now. " + _first_sentence(str(exc))}
+        if silent:
+            log.info("Heard during the conversation, but it wasn't for Qwen; it stayed quiet.")
+            yield {"type": "silent"}
+            yield {"type": "done", "timing": {"total_ms": round((time.monotonic() - began) * 1000),
+                                              "first_words_ms": None, "recognized_ms": None}, "follow_up": spoken}
+            return
         with self._lock:
             self._history.append(exchange)
             del self._history[:-self.exchanges]
@@ -137,6 +174,8 @@ class Brain:
         except Exception:
             name, personality, style = settings.name, "", "Brief and warm."
         system = prompts.BRAIN.format(name=name, personality=personality, style=style)
+        if self.rules is not None:  # the owner's own instructions: outside <data>, which is information only
+            system = prompts.with_rules(system, self.rules.texts("conversation"))
         with self._lock:
             past = [message for old in self._history for message in old]
         return [{"role": "system", "content": system + "\n\n" + self._data()}, *past, *exchange]
@@ -163,10 +202,7 @@ class Brain:
         return "<data>\n" + "\n".join(lines) + "\n</data>"
 
     def _facts(self) -> list[str]:
-        if self.memory_file is None or not self.memory_file.exists():
-            return []
-        return [line[2:].strip() for line in self.memory_file.read_text(encoding="utf-8").splitlines()
-                if line.startswith("- ")]
+        return self.facts.list() if self.facts is not None else []
 
     # Tools ------------------------------------------------------------------------------------------------------
     def _run_tool(self, call: Any) -> str:
@@ -256,16 +292,71 @@ class Brain:
         return f"Now speaking as {persona.name}."
 
     def _tool_remember(self, fact: str) -> str:
-        if self.memory_file is None:
+        if self.facts is None:
             return "Error: memory isn't set up."
-        fact = " ".join(fact.split())[:300]
-        self.memory_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.memory_file, "a", encoding="utf-8") as handle:
-            handle.write(f"- {fact}\n")
+        try:
+            self.facts.add(fact)
+        except RuleError as exc:
+            return f"Error: {exc}"
         return "Remembered."
+
+    def _tool_add_rule(self, rule: str, applies_to: str = "everything") -> str:
+        if self.rules is None:
+            return "Error: rules aren't set up."
+        try:
+            spoken = getattr(self._turn, "spoken", False)
+            saved = self.rules.add(rule, applies_to, source="voice" if spoken else "typed")
+        except RuleError as exc:
+            return f"Error: {exc}"
+        return (f"Saved rule {saved.id}, for {saved.applies_to}: {saved.text}. It applies from now on; confirm it to "
+                "the owner in a few words.")
+
+    def _tool_list_rules(self) -> str:
+        rules = self.rules.list() if self.rules is not None else []
+        if not rules:
+            return "There are no rules yet."
+        return "\n".join(f"{rule.id} ({rule.applies_to}): {rule.text}" for rule in rules)
+
+    def _tool_remove_rule(self, rule: str) -> str:
+        if self.rules is None:
+            return "Error: rules aren't set up."
+        try:
+            removed = self.rules.remove(rule)
+        except RuleError as exc:
+            return f"Error: {exc}"
+        return f"Removed the rule: {removed.text}"
 
     def _tool_devices(self) -> str:
         return self._devices() if self._devices is not None else "Device information isn't available."
+
+
+class _Opening:
+    """The start of a reply that may be only <silent>: held back just while it still could be, so a real answer (which
+    starts with anything but "<") isn't delayed at all."""
+
+    def __init__(self, active: bool) -> None:
+        self.active, self.held = active, ""
+
+    def feed(self, piece: str) -> tuple[str, bool]:
+        """What to pass on now, and whether the reply turned out to be silence."""
+        if not self.active:
+            return piece, False
+        self.held += piece
+        start = self.held.lstrip().lower()
+        if start.startswith(prompts.SILENT):
+            self.active = False
+            return "", True
+        if prompts.SILENT.startswith(start):
+            return "", False
+        self.active, held, self.held = False, self.held, ""
+        return held, False
+
+    def end(self) -> tuple[str, bool]:
+        """The reply ended while held back: what to pass on, and whether it was silence."""
+        if not self.active:
+            return "", False
+        self.active = False
+        return ("", True) if self.held.lstrip().lower().startswith(prompts.SILENT) else (self.held, False)
 
 
 def _first_sentence(text: str) -> str:

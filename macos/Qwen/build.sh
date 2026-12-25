@@ -36,7 +36,9 @@ fi
 # The app uses no SwiftUI macros: with the macOS 27 SDK, @State and the other SwiftUI macros need a plugin that only
 # Xcode has (see PersonaForm in Sources/Qwen/PersonasView.swift). If one slips back in, say so plainly.
 build_log="$(mktemp "${TMPDIR:-/tmp}/qwen-build.XXXXXX")"
-if ! swift build -c release --arch arm64 2>&1 | tee "$build_log"; then
+# The command line tools' linker warns about two search paths that only Xcode has; harmless, so not shown.
+harmless="/search path '\/Library\/Developer\/CommandLineTools\/Developer.*' not found/d"
+if ! swift build -c release --arch arm64 2>&1 | sed "$harmless" | tee "$build_log"; then
   if grep -q "plugin for module 'SwiftUIMacros' not found" "$build_log"; then
     echo "" >&2
     echo "The errors above come from a SwiftUI macro (such as @State) that needs Xcode's SwiftUIMacros plugin, which" >&2

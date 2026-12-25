@@ -163,6 +163,20 @@ public struct TargetInfo: Decodable, Equatable, Identifiable {
     public var problem: String?
 }
 
+/// The owner's standing rules (the Rules tab), and the facts Qwen remembers (rules.py).
+public struct RulesInfo: Decodable, Equatable {
+    public var rules: [RuleInfo]
+    public var facts: [String]
+}
+
+public struct RuleInfo: Decodable, Equatable, Identifiable {
+    public var id: String
+    public var text: String
+    public var appliesTo: String
+    public var source: String
+    public var created: Double
+}
+
 public struct PairingCode: Decodable, Equatable {
     public var code: String
     public var minutes: Int

@@ -29,6 +29,7 @@ log = logging.getLogger(__name__)
 
 SYNC_LIMIT = 570
 KEEP_HEAD, KEEP_TAIL = 2_000, 10_000
+FINISHED = ("completed", "succeeded", "failed", "error", "cancelled", "timeout", "done")  # an async operation's end
 
 
 class WorkspaceError(RuntimeError):
@@ -92,7 +93,7 @@ class Workspace:
             wait = min(wait * 1.5, 10.0)
             polled = self.transport.request("terminal", "GET", f"/operation/{operation}", timeout=60)
             state = str(_field(polled.body, "status") or "").lower()
-            if state in ("completed", "succeeded", "failed", "error", "cancelled", "timeout", "done"):
+            if state in FINISHED:
                 nested = _field(polled.body, "result") or polled.body
                 return _command_result(LiteResponse(polled.status, nested))
         return 124, f"The command was still running after {limit} s."
@@ -145,8 +146,9 @@ class Workspace:
             raise WorkspaceError(f"The project folder couldn't be prepared: {output.strip()[:300]}")
 
     def transport_run(self, command: str) -> tuple[int, str]:
+        """``command`` before the project folder exists (so from /; the command changes folder itself)."""
         response = self.transport.request("terminal", "POST", "/command/execute",
-                                          {"command": command, "timeout": 120}, timeout=150)
+                                          {"command": command, "timeout": 120, "working_directory": "/"}, timeout=150)
         return _command_result(response)
 
     def commit(self, message: str) -> str:

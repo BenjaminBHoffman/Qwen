@@ -15,6 +15,7 @@ from typing import Any
 from .. import settings as settings_module
 from ..devices import RemoteError, device_cookie, tailscale_hostname
 from ..personas import BUILTIN_VOICES
+from ..rules import RuleError
 from ..util.procs import run, which
 from ..voice import wsproto
 from ..voice.speech import SpeechError, to_wav16k
@@ -89,6 +90,9 @@ class Api:
             ("POST", "/api/devices/remote", self.set_remote),
             ("POST", "/api/targets/<tid>/<action>", self.target_action),
             ("GET", "/api/settings", self.get_settings), ("POST", "/api/settings", self.set_settings),
+            ("GET", "/api/rules", self.rules), ("POST", "/api/rules", self.add_rule),
+            ("POST", "/api/rules/<rid>/delete", self.remove_rule), ("POST", "/api/memory/forget", self.forget),
+            ("POST", "/api/speak", self.speak), ("POST", "/api/addressed", self.addressed),
         ]
 
     # Home -------------------------------------------------------------------------------------------------------
@@ -114,8 +118,13 @@ class Api:
     def wake(self, request: Request) -> dict[str, Any]:
         self.core.lifecycle.wake()
         if request.json().get("listen"):
-            self.core.events.add("listen", "I'm listening.", speak=True, listen=8.0)
+            self.core.listening()
         return {"presence": self.core.lifecycle.state}
+
+    def addressed(self, request: Request) -> dict[str, Any]:
+        """Whether Qwen would answer these words, heard outside a conversation (``qwenbot selftest`` checks it)."""
+        rest = self.core.addressing.named(str(request.json().get("text") or ""))
+        return {"for_qwen": rest is not None, "said": rest or ""}
 
     def doze(self, request: Request) -> dict[str, Any]:
         self.core.lifecycle.doze()
@@ -337,6 +346,39 @@ class Api:
         else:
             raise HttpError(404, f"Targets can't {action}.")
         return {"ok": True}
+
+    # Rules and memory -------------------------------------------------------------------------------------------
+    def rules(self, request: Request) -> dict[str, Any]:
+        return {"rules": [asdict(rule) for rule in self.core.rules.list()], "facts": self.core.facts.list()}
+
+    def add_rule(self, request: Request) -> dict[str, Any]:
+        body = request.json()
+        try:
+            rule = self.core.rules.add(str(body.get("text") or ""), str(body.get("applies_to") or "everything"),
+                                       source="app")
+        except RuleError as exc:
+            raise HttpError(400, str(exc)) from None
+        return asdict(rule)
+
+    def remove_rule(self, request: Request) -> dict[str, Any]:
+        try:
+            return asdict(self.core.rules.remove(request.params["rid"]))
+        except RuleError as exc:
+            raise HttpError(404, str(exc)) from None
+
+    def forget(self, request: Request) -> dict[str, Any]:
+        if not self.core.facts.forget(str(request.json().get("fact") or "")):
+            raise HttpError(404, "Qwen doesn't remember that.")
+        return {"ok": True}
+
+    def speak(self, request: Request) -> dict[str, Any]:
+        """Have the app say something now: ``qwenbot selftest`` checks the voice and the speakers with it."""
+        text = " ".join(str(request.json().get("text") or "").split())[:300]
+        if not text:
+            raise HttpError(400, "Give the words to say.")
+        if not self.core.streams:
+            return {"queued": False, "why": "The app isn't connected to the core's audio stream."}
+        return {"queued": True, "id": self.core.events.add("progress", text, speak=True).id}
 
     # Settings ---------------------------------------------------------------------------------------------------
     def get_settings(self, request: Request) -> dict[str, Any]:

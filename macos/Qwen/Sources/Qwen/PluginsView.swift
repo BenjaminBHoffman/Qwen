@@ -9,28 +9,28 @@ struct PluginsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Built in").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+            SectionTitle("Built in")
             ForEach(model.plugins.filter { $0.kind == "core" }) { plugin in
                 HStack(alignment: .top) {
                     Image(systemName: plugin.enabled == true ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(plugin.enabled == true ? Color.green : Color.secondary)
+                        .foregroundStyle(plugin.enabled == true ? Theme.amber : Theme.dim)
                     VStack(alignment: .leading) {
                         Text(plugin.name).font(.callout)
-                        Text(plugin.detail ?? "").font(.caption).foregroundStyle(.secondary)
+                        Text(plugin.detail ?? "").font(.caption).foregroundStyle(Theme.dim)
                         if let problem = plugin.problem, !problem.isEmpty {
-                            Text(problem).font(.caption2).foregroundStyle(.orange)
+                            Text(problem).font(.caption2).foregroundStyle(Theme.ember)
                         }
                     }
                 }
             }
-            Text("MCP servers").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+            SectionTitle("MCP servers")
             let servers = model.plugins.filter { $0.kind == "mcp" }
             if servers.isEmpty {
                 Text("None yet. An MCP server gives Qwen new tools, such as reading your notes or a calendar.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(Theme.dim)
             }
             ForEach(servers) { plugin in
-                Card(tint: .blue) {
+                Card(tint: Theme.amber) {
                     HStack {
                         Text(plugin.name).font(.headline)
                         Spacer()
@@ -38,19 +38,19 @@ struct PluginsView: View {
                                                  set: { model.pluginAction(plugin.name, "enable", ["enabled": $0]) }))
                             .labelsHidden().toggleStyle(.switch).controlSize(.small)
                     }
-                    Text(plugin.command ?? "").font(.caption.monospaced()).foregroundStyle(.secondary)
+                    Text(plugin.command ?? "").font(.caption.monospaced()).foregroundStyle(Theme.dim)
                     if let problem = plugin.problem, !problem.isEmpty {
-                        Text(problem).font(.caption2).foregroundStyle(.orange)
+                        Text(problem).font(.caption2).foregroundStyle(Theme.ember)
                     }
                     ForEach(plugin.tools ?? []) { tool in
                         HStack {
                             VStack(alignment: .leading) {
                                 Text(tool.name).font(.caption.weight(.medium))
-                                Text(tool.description).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                                Text(tool.description).font(.caption2).foregroundStyle(Theme.dim).lineLimit(2)
                             }
                             Spacer()
                             if tool.readOnly {
-                                Text("reads only").font(.caption2).foregroundStyle(.secondary)
+                                Text("reads only").font(.caption2).foregroundStyle(Theme.dim)
                             } else {
                                 Toggle("Trusted", isOn: Binding(get: { tool.trusted }, set: {
                                     model.pluginAction(plugin.name, "trust", ["tool": tool.name, "trusted": $0])
@@ -65,11 +65,11 @@ struct PluginsView: View {
                     .controlSize(.small)
                 }
             }
-            Text("Add an MCP server").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
-            TextField("Name (for example notes)", text: $form.name).textFieldStyle(.roundedBorder)
+            SectionTitle("Add an MCP server")
+            TextField("Name (for example notes)", text: $form.name).hudField()
             TextField("Command (for example npx -y @modelcontextprotocol/server-filesystem ~/Notes)",
                       text: $form.command)
-                .textFieldStyle(.roundedBorder)
+                .hudField()
             Button("Add") {
                 model.addPlugin(name: form.name, command: form.command)
                 form.name = ""

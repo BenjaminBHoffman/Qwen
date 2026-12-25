@@ -33,14 +33,21 @@ memory (it works with less, slowly); about 90 GB free.
 
 ## Use
 
-- **Talk**: say "Qwen wake up", or tap the orb. Qwen answers out loud; talk over it to interrupt.
+- **Talk**: start with its name: "Qwen, what's on today?" (or say "Qwen wake up", or tap the orb). For a few seconds
+  after it answers, carry on without the name. It ignores everything else in the room: other people, the TV,
+  noises. To interrupt, say "Qwen, stop" (or just "stop" while it talks). It speaks unprompted only about the work
+  you gave it.
 - **Build something**: describe it ("make me a command-line tool that tracks my running times"). Qwen asks a
   question or two, then starts a project. You'll hear when milestones finish, when it needs a decision, and when
   it's done; then it offers to copy the project to `~/Qwen Projects`.
-- **The orb**: breathes when idle, ripples with your voice, swirls while it thinks, swells as it speaks, circles
-  while it works in the background, and turns amber when something needs you.
+- **The orb**: a turning sphere of amber light around a swirling core, inside a HUD. It always moves; it ripples with
+  your voice, spins fast and lights up while it thinks, swells as it speaks, and turns red-orange when something
+  needs you.
 - **The panel**: drag it to any corner; the chevron opens the tabs.
   - **Home**: type to Qwen, approve or decline what's waiting, answer questions, follow projects and models.
+  - **Rules**: how Qwen behaves from now on. Say "from now on, never use emoji" (or "always", "I prefer") and Qwen
+    keeps the rule and follows it every time; rules for projects reach the orchestrator and coder too. Add or delete
+    rules here, and see what Qwen remembers.
   - **Plugins**: Qwen's cores and services, and MCP servers you add (read-only tools work at once; any other tool
     only once you trust it).
   - **Devices**: phones and PCs that talk to Qwen over Tailscale (pair them here), the machines it works on (the
@@ -52,7 +59,8 @@ memory (it works with less, slowly); about 90 GB free.
     from a sentence (Qwen3-TTS VoiceDesign) and keeps it as the persona's voice.
 
 In Terminal, the command is `qwenbot` (not `qwen`, which Alibaba's Qwen Code already uses): `qwenbot doctor`
-checks everything; `qwenbot say "..."` and `qwenbot project "title" "brief"` work without talking; `qwenbot wakeword
+checks everything is in place; `qwenbot selftest` (with the app open) uses each part once, end to end, and says
+what to fix; `qwenbot say "..."` and `qwenbot project "title" "brief"` work without talking; `qwenbot wakeword
 train` retrains the wake phrase if you change it in `~/qwen-home/config/qwen.yaml`.
 
 ## How it fits together

@@ -162,3 +162,34 @@ containment, and the app is new. Ported modules keep their original comments, in
 25. **Designed voices** (voice/tts.py's VoiceDesigner, personas.design_voice). "Describe a voice" runs Qwen3-TTS
     VoiceDesign (1.7B, 8-bit, loaded only while designing) on a fixed passage and keeps the result as the persona's
     clip, marked as a synthetic voice, so the cloning voice keeps it consistent sentence to sentence.
+
+26. **Rules the owner sets** (rules.py, the Rules tab). "From now on...", "always", "never", "I prefer": the brain saves
+    the rule with add_rule, in the owner's words, says what it covers, and confirms; when a correction sounds lasting,
+    it asks first. A rule covers the conversation, projects, or everything, and lives in `config/rules.json`. Every
+    turn, the brain's system prompt lists the conversation's rules as the owner's instructions, after its own rules
+    and outside the `<data>` it treats as information; the orchestrator and the coder get the project rules in the
+    design, plan, code, and review prompts, and the spoken summary gets the conversation's. Rules never change what
+    needs approval (the gate doesn't read them). Facts ("remember that...") stay data, in `config/memory.md`; the
+    Rules tab lists both, and adds and deletes them.
+
+27. **The look, and speaking without the microphone** (Theme.swift, OrbView.swift, Audio.swift). A dark HUD lit in
+    amber: thin lines, corner brackets, monospaced labels. The orb is an original design: a turning sphere of about
+    900 light fragments gathered in patches, a white-hot swirling core, and rings, ticks, a scanner, and brackets
+    around it, always moving, brighter and faster while it thinks or speaks. Found live (December 2026): the app
+    readied its audio only once the microphone was allowed, so without that permission every sentence was dropped
+    unheard. The speakers are now set up at launch, and the microphone, with echo cancellation, joins when allowed
+    (`defaults write local.qwen.agent echoCancellation -bool NO` turns echo cancellation off). The app logs its audio
+    and stream to `data/logs/app.log`, and `qwenbot selftest` checks the voice from the words to the speakers.
+
+28. **Who Qwen answers** (voice/address.py, voice/stream.py). Found live (December 2026): while awake, Qwen answered
+    every turn it heard, including other people, the TV, and noises, and each answer kept it awake. Now the app
+    streams the microphone whenever it runs (the wake listener already held the microphone, so nothing new is
+    recorded), and the core recognises each turn on this Mac, then keeps it only if a sentence starts with Qwen's
+    name ("Qwen, ...", "Hey Qwen, ...", as recognition spells it: `voice.name_sounds_like`, plus the active
+    persona's name), or the conversation is open: for `voice.follow_up_seconds` after Qwen last spoke, asked
+    something, or was woken. Those turns, without the name, reach the brain marked as such, and it answers `<silent>`
+    when they aren't meant for it; a silent turn is neither said nor remembered. Everything else is dropped unseen:
+    never shown, sent to a model, or logged beyond its first word (for tuning the name's spellings). Talking over Qwen
+    stops it only for its name or a short "stop", "wait", or "never mind", and its own voice heard back is ignored.
+    Qwen speaks unprompted only for the work it was given: milestones, questions, approvals, and finished projects.
+    `voice.needs_name: false` brings back answering everything while awake.

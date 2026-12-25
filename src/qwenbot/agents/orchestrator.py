@@ -73,8 +73,10 @@ class Orchestrator:
     def __init__(self, client: Client, store: Store, gate: Gate, events: EventFeed, *, max_milestones: int = 12,
                  review_rounds: int = 3, coder_turns: int = 60, command_timeout: int = 300,
                  search: Callable[[str], str] | None = None,
-                 deliver: Callable[[Project], str] | None = None, coder_role: str = "coder") -> None:
+                 deliver: Callable[[Project], str] | None = None, coder_role: str = "coder",
+                 rules: Callable[[str], list[str]] | None = None) -> None:
         self.base_client, self.store, self.gate, self.events = client, store, gate, events
+        self.rules = rules  # the owner's rules for a scope ("projects", "conversation"); rules.py
         self.client: Client = client
         self.coder_role = coder_role
         self.max_milestones, self.review_rounds = max_milestones, review_rounds
@@ -123,7 +125,7 @@ class Orchestrator:
 
     # Phases ------------------------------------------------------------------------------------------------------
     def _design(self, project: Project, stop: threading.Event) -> str:
-        messages: list[dict[str, Any]] = [{"role": "system", "content": prompts.DESIGN},
+        messages: list[dict[str, Any]] = [{"role": "system", "content": self._prompt(prompts.DESIGN)},
                                           {"role": "user", "content": f"Project: {project.title}\n\nBrief from the "
                                                                       f"owner:\n<data>\n{project.brief}\n</data>"}]
         tools = [SEARCH_TOOL] if self.search else None
@@ -146,7 +148,7 @@ class Orchestrator:
         return self._chat(messages, stop, purpose="design").content.strip()
 
     def _plan(self, project: Project, stop: threading.Event) -> list[dict[str, Any]]:
-        messages = [{"role": "system", "content": prompts.DESIGN},
+        messages = [{"role": "system", "content": self._prompt(prompts.DESIGN)},
                     {"role": "user", "content": f"Project: {project.title}\n\n<data>\n{project.brief}\n</data>"},
                     {"role": "assistant", "content": project.design},
                     {"role": "user", "content": prompts.PLAN.format(most=self.max_milestones)}]
@@ -171,7 +173,7 @@ class Orchestrator:
         coder = Coder(self.client, lambda kind, text, detail: self.store.log(project.id, idx, "coder", kind, text,
                                                                              detail),
                       turns=self.coder_turns, command_timeout=self.command_timeout,
-                      role=project.coder or self.coder_role)
+                      role=project.coder or self.coder_role, rules=self._rules("projects"))
         done_before = "\n".join(f"- {m.title}: {m.summary[:200]}" for m in project.milestones
                                 if m.status == "done")
         feedback = f"The owner said: {project.answer}" if project.answer else ""
@@ -216,7 +218,7 @@ class Orchestrator:
                    f"<data>\n{output[-6000:]}\n</data>\nThe coder {'says it finished' if claimed else 'did not finish'}"
                    f": <data>{summary[:2000]}</data>\nDiff:\n<data>\n{diff[:40000]}\n</data>")
         try:
-            reply = self._chat([{"role": "system", "content": prompts.REVIEW},
+            reply = self._chat([{"role": "system", "content": self._prompt(prompts.REVIEW)},
                                 {"role": "user", "content": content}], stop, purpose="review")
             data = extract_json(reply.content)
         except ModelError:
@@ -242,7 +244,7 @@ class Orchestrator:
                        "final check: all passing" if not failing else f"final check: failing {', '.join(failing)}")
         workspace.commit("Finished")
         try:
-            summary = self._chat([{"role": "system", "content": prompts.SUMMARY},
+            summary = self._chat([{"role": "system", "content": self._prompt(prompts.SUMMARY, "conversation")},
                                   {"role": "user", "content": f"Project: {project.title}\n<data>\n" + "\n".join(
                                       f"- {m.title}: {m.summary[:300]}" for m in project.milestones) +
                                    (f"\nStill failing at the end: {', '.join(failing)}" if failing else "") +
@@ -276,6 +278,15 @@ class Orchestrator:
         self._say(project, f"{project.title} is in {where} on your Mac.")
 
     # Helpers -----------------------------------------------------------------------------------------------------
+    def _rules(self, scope: str) -> list[str]:
+        return list(self.rules(scope)) if self.rules is not None else []
+
+    def _prompt(self, prompt: str, scope: str = "projects") -> str:
+        """A prompt with the owner's rules for ``scope`` after it (the summary is spoken, so it gets their rules for
+        the conversation)."""
+        heading = prompts.PROJECT_RULES if scope == "projects" else prompts.RULES
+        return prompts.with_rules(prompt, self._rules(scope), heading)
+
     def _wait(self, project: Project, question: str, milestone: Milestone | None) -> str:
         self.store.update(project.id, status="waiting", question=question[:600])
         if milestone is not None:

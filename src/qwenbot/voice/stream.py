@@ -51,6 +51,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from .address import Addressing
 from .wsproto import BINARY, TEXT, WebSocket, WebSocketError
 
 log = logging.getLogger(__name__)
@@ -211,7 +212,6 @@ class TurnDetector:
         return min(float(self.quiet_max), self.quiet_min + self._last_loud * self.per_ms)
 
 
-QUIET_STATES = frozenset({"dozing", "asleep", "working"})
 
 
 @dataclass
@@ -230,6 +230,7 @@ class AudioSession:
     its own thread; a watcher tells the app when the lifecycle changes, and says announcements when the app is free."""
 
     preroll_frames = 15
+    shortest_ms = 300  # outside a conversation, a shorter sound (a knock, a click) isn't worth recognising
     partial_every_ms = 300
     watch_every = 0.2
     stale_seconds = 60.0
@@ -251,8 +252,10 @@ class AudioSession:
         self._sentence = 0
         self._played = 0
         self._playing_until = 0.0
-        self._listen_until = 0.0
-        self._tell_listening = False
+        self._listen_until = 0.0  # the conversation is open until then: no name needed (decision 28)
+        self._barge = self._conversation = self._shown = False
+        self._recent: deque[str] = deque(maxlen=6)  # what Qwen said last, to know its own voice heard back
+        self._plain = Addressing()
         self._state = ""
         self._closed = threading.Event()
         feed = getattr(server, "events", None)
@@ -342,28 +345,21 @@ class AudioSession:
 
     def _frame(self, frame: bytes) -> None:
         with self._lock:
-            if not self._awake():
-                self._preroll.clear()
-                self._set_state(self._idle_state())
+            if getattr(self.server, "transcriber", None) is None:
                 return
             guarded = self._busy()
             event = self.detector.frame(level(frame), guarded=guarded, words=self._partial)
             if self._hearing is None:
                 self._preroll.append(frame)
-                if event == "start":
-                    if guarded:
-                        self._interrupt()
-                    self._begin_hearing()
+                if event == "start":  # talking over Qwen stops it only once the words say so (_decide)
+                    self._begin_hearing(barge=guarded)
                 return
             self._hearing.add(frame)
             if len(self._turn_pcm) < TURN_AUDIO_MOST:
                 self._turn_pcm += frame
             self._heard_ms += FRAME_MS
             if self._heard_ms % self.partial_every_ms == 0:
-                partial = self._hearing.partial()
-                if partial and partial != self._partial:
-                    self._partial = partial
-                    self._send({"type": "heard", "text": partial, "final": False})
+                self._show_partial()
             if event == "pause":
                 finished = self._turn_finished()
                 if finished:
@@ -385,64 +381,143 @@ class AudioSession:
             log.exception("Smart Turn failed; this turn ends on silence")
             return None
 
-    def _begin_hearing(self) -> None:
+    def _begin_hearing(self, *, barge: bool = False) -> None:
         try:
             self._hearing = self.server.transcriber.listen()
         except Exception:
             log.exception("Recognizing a turn couldn't start")
             self.detector.in_turn = False
             return
-        self._heard_ms, self._partial = 0, ""
+        self._heard_ms, self._partial, self._shown = 0, "", False
+        self._barge, self._conversation = barge, self._in_conversation()  # judged as the turn began
         self._turn_pcm = bytearray()
         for kept in self._preroll:
             self._hearing.add(kept)
             self._turn_pcm += kept
         self._preroll.clear()
-        self._set_state("hearing")
+        if self._conversation and not barge:
+            self._set_state("hearing")
+
+    def _show_partial(self) -> None:
+        """The words so far, shown only once they're for Qwen: in an open conversation, or after its name."""
+        partial = self._hearing.partial()
+        if not partial or partial == self._partial:
+            return
+        self._partial = partial
+        if self._conversation or self._addressing().named(partial) is not None:
+            if not self._barge:
+                self._set_state("hearing")
+            self._shown = True
+            self._send({"type": "heard", "text": partial, "final": False})
 
     def _end_hearing(self) -> None:
         hearing, self._hearing = self._hearing, None
+        audio, self._turn_pcm = bytes(self._turn_pcm), bytearray()
+        barge, conversation = self._barge, self._conversation
+        if not conversation and not barge and self._heard_ms < self.shortest_ms:
+            hearing.cancel()
+            self._dismiss()
+            return
         began = self.clock()
         try:
             text = hearing.finish()
         except Exception:
             log.exception("Recognizing a turn failed")
             text = ""
+        kind = self._decide(text, conversation=conversation, barge=barge)
+        if kind == "ignore":
+            self._dismiss(text)
+            return
         self._send({"type": "heard", "text": text, "final": True})
-        audio, self._turn_pcm = bytes(self._turn_pcm), bytearray()
-        if text:
-            self._start_turn(text, recognized_ms=(self.clock() - began) * 1000, audio=audio)
-        else:
-            self._set_state("listening")
+        if kind == "stop":
+            self._interrupt()
+            self._listen_until = max(self._listen_until, self.clock() + self._follow_up())
+            self._set_state(self._idle_state())
+            return
+        if kind == "wake":
+            listening = getattr(self.server, "listening", None)
+            if callable(listening):
+                listening()
+            self._set_state(self._idle_state())
+            return
+        if barge:
+            self._interrupt()
+        self._start_turn(text, recognized_ms=(self.clock() - began) * 1000, audio=audio,
+                         follow_up=kind == "follow_up")
+
+    def _decide(self, text: str, *, conversation: bool, barge: bool) -> str:
+        """What a heard turn is: "named" (answer it), "follow_up" (in an open conversation, without the name: the
+        brain answers unless it isn't for Qwen), "stop", "wake" (the name alone), or "ignore"."""
+        text = text.strip()
+        if not text:
+            return "ignore"
+        addressing = self._addressing()
+        if barge and addressing.echo(text, self._recent):
+            return "ignore"  # Qwen's own voice, heard back through the speakers
+        rest = addressing.named(text)
+        if rest is not None:
+            if addressing.is_stop(rest):
+                return "stop"
+            if addressing.is_wake(rest):
+                return "stop" if barge else "wake"
+            return "named"
+        if (barge or conversation) and addressing.is_stop(text):
+            return "stop"
+        if barge:
+            return "ignore"
+        needs_name = bool(self._voice("needs_name", True))
+        if conversation:
+            return "follow_up" if needs_name else "named"
+        lifecycle = getattr(self.server, "lifecycle", None)
+        if not needs_name and lifecycle is not None and lifecycle.state == "awake":
+            return "named"
+        return "ignore"
+
+    def _dismiss(self, text: str = "") -> None:
+        """A turn that wasn't for Qwen: dropped, with any words already shown cleared. Only its first word is logged,
+        to tune the name's spellings (voice.name_sounds_like) without keeping what was said."""
+        if self._shown:
+            self._send({"type": "heard", "text": "", "final": True})
+        self._shown = False
+        words = text.split()
+        if words:
+            log.info("Heard speech that wasn't for Qwen (it began %r); ignored.", words[0].strip(",.!?").lower()[:20])
+        if not self._busy():
+            self._set_state(self._idle_state())
 
     # The turn ----------------------------------------------------------------------------------------------------
     def _start_turn(self, text: str, *, recognized_ms: float | None = None, typed: bool = False,
-                    audio: bytes = b"") -> None:
+                    audio: bytes = b"", follow_up: bool = False) -> None:
         self._cancel_turn()
         cancel = threading.Event()
-        worker = threading.Thread(target=self._answer, args=(text, cancel, recognized_ms, typed, audio),
+        worker = threading.Thread(target=self._answer, args=(text, cancel, recognized_ms, typed, audio, follow_up),
                                   name="audio-turn", daemon=True)
         self._turn = (worker, cancel)
         self._set_state("thinking")
         worker.start()
 
     def _answer(self, text: str, cancel: threading.Event, recognized_ms: float | None, typed: bool,
-                audio: bytes = b"") -> None:
+                audio: bytes = b"", follow_up: bool = False) -> None:
         options: dict[str, Any] = {"spoken": not typed, "device": None, "recognized_ms": recognized_ms,
                                    "cancel": cancel}
         if audio:
             options["audio"] = audio
+        if follow_up:
+            options["follow_up"] = True
         events = self.server.converse_stream(text, **options)
+        spoke = False
         try:
             for event in events:
                 if cancel.is_set():
                     break
                 if event["type"] == "say":
-                    self._speak(event["text"], cancel)
+                    spoke = self._speak(event["text"], cancel) is not None or spoke
                 elif event["type"] == "reply":
                     self._send({"type": "reply", "say": event["say"], "show": event["show"]})
                     for sentence in _sentences(event["say"]):
-                        self._speak(sentence, cancel)
+                        spoke = self._speak(sentence, cancel) is not None or spoke
+                elif event["type"] == "silent":  # heard in the conversation, but not meant for Qwen
+                    self._send({"type": "heard", "text": "", "final": True})
                 elif event["type"] == "done":
                     self._send({"type": "done", "timing": event["timing"], "follow_up": event["follow_up"]})
         except Exception:
@@ -450,8 +525,11 @@ class AudioSession:
         finally:
             events.close()
         with self._lock:
+            if spoke and not cancel.is_set():  # the conversation stays open a few seconds after Qwen speaks
+                self._listen_until = max(self._listen_until,
+                                         max(self._playing_until, self.clock()) + self._follow_up())
             if not cancel.is_set() and self._hearing is None:
-                self._set_state("speaking" if self._busy_speaking() else "listening")
+                self._set_state("speaking" if self._busy_speaking() else self._idle_state())
 
     def _speak(self, sentence: str, cancel: threading.Event) -> tuple[int, float] | None:
         """Voice one sentence and send it; returns its number and how long it plays, or ``None`` when cancelled."""
@@ -463,6 +541,7 @@ class AudioSession:
         with self._lock:
             # Before it's sent: the app's "played" can come back at once, and must not be undone by this.
             self._playing_until = max(self._playing_until, self.clock()) + seconds
+        self._recent.append(sentence)
         with self._send_lock:
             self._sentence += 1
             number = self._sentence
@@ -492,10 +571,8 @@ class AudioSession:
                 with self._lock:
                     reports += self._finish_saying()
                     self._say_next()
-                    idle = self._idle_state()
-                    if self._hearing is None and not self._busy() and (
-                            self._state in QUIET_STATES or idle in QUIET_STATES or self._tell_listening):
-                        self._set_state(idle)
+                    if self._hearing is None and not self._busy():
+                        self._set_state(self._idle_state())  # e.g. "listening" to "idle" as a conversation ends
                 for report in reports:
                     self._report(*report)
             except Exception:
@@ -560,11 +637,9 @@ class AudioSession:
         reports = [(saying.event.id, "spoken", saying.seconds)] if saying.event.kind else []
         if saying.cancel.is_set():
             return reports
-        follow_up = float(getattr(getattr(self.server, "settings", None), "follow_up_seconds", 8.0))
-        listen = follow_up if saying.event.follow_up else float(saying.event.listen or 0.0)
+        listen = self._follow_up() if saying.event.follow_up else float(saying.event.listen or 0.0)
         if listen > 0:
             self._listen_until = max(self._listen_until, self.clock() + listen)
-            self._tell_listening = True
         return reports
 
     def _report(self, event_id: int, state: str, seconds: float = 0.0) -> None:
@@ -584,21 +659,28 @@ class AudioSession:
     def _busy_speaking(self) -> bool:
         return self.clock() < self._playing_until
 
-    def _taking_turns(self) -> bool:
-        """Awake, or listening for the answer to an announcement."""
-        lifecycle = self.server.lifecycle
-        return lifecycle is None or lifecycle.state == "awake" or self.clock() < self._listen_until
-
-    def _awake(self) -> bool:
-        return self._taking_turns() or self._busy()
+    def _in_conversation(self) -> bool:
+        """A conversation is open (Qwen spoke a moment ago, asked something, or was just woken): no name needed."""
+        return self.clock() < self._listen_until
 
     def _idle_state(self) -> str:
-        return "listening" if self._taking_turns() else str(self.server.lifecycle.state)
+        if self._in_conversation():
+            return "listening"
+        lifecycle = getattr(self.server, "lifecycle", None)
+        state = str(lifecycle.state) if lifecycle is not None else "awake"
+        return "idle" if state == "awake" else state
+
+    def _addressing(self) -> Addressing:
+        return getattr(self.server, "addressing", None) or self._plain
+
+    def _voice(self, name: str, default: Any) -> Any:
+        return getattr(getattr(getattr(self.server, "settings", None), "voice", None), name, default)
+
+    def _follow_up(self) -> float:
+        return float(self._voice("follow_up_seconds", 8.0))
 
     def _set_state(self, state: str) -> None:
         with self._lock:
-            if state != "speaking":
-                self._tell_listening = False
             if state == self._state:
                 return
             self._state = state
