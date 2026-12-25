@@ -28,6 +28,8 @@ APP_READS: tuple[tuple[str, str], ...] = (
     ("/api/plugins", "[PluginInfo]"),
     ("/api/voiceid", "VoiceIDStatus"),
     ("/api/rules", "RulesInfo"),
+    ("/api/chat", "ChatLog"),
+    ("/api/workspace", "WorkTrail"),
 )
 
 
@@ -35,7 +37,9 @@ def models(source: str) -> dict[str, list[tuple[str, Kind]]]:
     """The Decodable structs in Swift ``source``: name -> [(field, type)]."""
     found: dict[str, list[tuple[str, Kind]]] = {}
     for match in _STRUCT.finditer(source):
-        found[match.group(1)] = [(name, parse(kind)) for name, kind in _FIELD.findall(match.group(2))]
+        # A comment after a property (`public var style: [String]?  // ...`) isn't part of its type: before this, the
+        # comment hid the `?`, and an optional field was checked as a required one.
+        found[match.group(1)] = [(name, parse(kind.split("//", 1)[0])) for name, kind in _FIELD.findall(match.group(2))]
     return found
 
 

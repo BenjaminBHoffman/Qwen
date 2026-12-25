@@ -52,6 +52,18 @@ public struct Part: Decodable, Equatable {
             "thing.parts.p.delivered_to: missing, and the app needs it",
         ])
 
+    def test_a_comment_after_a_property_is_not_part_of_its_type(self):
+        # RulesInfo.style has one; it used to hide the `?`, so an optional field was checked as a required one.
+        structs = appcontract.models("""
+public struct Info: Decodable, Equatable {
+    public var style: [String]?  // how Qwen talks to the owner (grow.py)
+    public var name: String // its name
+}
+""")
+        self.assertEqual(structs["Info"], [("style", ("optional", ("list", ("named", "String")))),
+                                           ("name", ("named", "String"))])
+        self.assertEqual(appcontract.problems({"name": "x"}, "Info", structs), [])
+
     def test_the_real_models_are_read(self):
         structs = appcontract.load(MODELS)
         self.assertIn(("inUse", ("named", "Int")), structs["RoleStatus"])
@@ -97,6 +109,15 @@ class LiveContractTests(TempHome):
         core.devices.add("Shortcut")
         core.rules.add("Never use emoji.", "conversation")
         core.facts.add("My sister is Ana.")
+        core.set_traits("qwen", {"formality": 0.5, "pace": -0.25})  # the Customize panel, with Grow's changes
+        core.adjust_talk("faster", 1, False)
+        core.adjust_talk("playful", 2, False)
+        message = core.chat.add("you", "Qwen, what's the weather?")  # the Chat tab's transcript
+        core.chat.extend(core.chat.add("qwen", "Sunny."), "About seventy.")
+        core.chat.add("qwen", "Milestone 1 of 3 is done.", "update")
+        assert message
+        core.trail.add("command", "pytest -q", "3 passed", True, "Recipe scaler")  # the workspace window's trail
+        core.trail.add("file", "src/scale.py", "12 lines", None, "Recipe scaler")
 
     def get(self, path):
         response = net.request("GET", self.base + path, timeout=5, headers={"X-Qwen-Token": self.token})
@@ -110,6 +131,15 @@ class LiveContractTests(TempHome):
                 self.assertEqual(appcontract.problems(answer, kind, self.structs, path), [])
 
     def test_the_lists_were_really_filled(self):
+        qwen = self.get("/api/personas")["personas"][0]
+        self.assertEqual((len(qwen["changes"]), qwen["traits"]["formality"], qwen["effective"]["humor"]),
+                         (2, 0.5, 0.5))
+        self.assertEqual(set(qwen["notes"]), {"pace", "humor"})
+        trail = self.get("/api/workspace")["entries"]
+        self.assertEqual([entry["ok"] for entry in trail[-2:]], [True, None])  # a file has no "ok": optional in the app
+        chat = self.get("/api/chat")["messages"]
+        self.assertIn("update", [m["kind"] for m in chat[:-3]])  # the projects' announcements, as they were made
+        self.assertEqual([m["kind"] for m in chat[-3:]], ["spoken", "spoken", "update"])
         summary = self.get("/api/summary")
         self.assertEqual(summary["current"]["title"], "Recipe scaler")
         self.assertEqual(len(summary["approvals"]), 1)

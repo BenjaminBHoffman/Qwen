@@ -47,19 +47,67 @@ _SIZE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([KMGT]?)(?:i?B)?\s*$", re.IGNORECASE
 _UNIT = {"": 1, "K": 1024, "M": 1024 ** 2, "G": GIB, "T": 1024 ** 4}
 
 
-TOOLCHAIN = ("git build-essential pkg-config ca-certificates curl wget unzip zip jq ripgrep sqlite3 shellcheck "
-             "python3 python3-dev python3-venv python3-pip pipx nodejs npm golang-go rustc cargo "
-             "default-jdk-headless docker.io gh")
-TOOLCHAIN_MARK = "/var/lib/qwen/toolchain-1"  # a new list gets a new number, so every workbench is equipped again
-EQUIP = f"""set -e
-if [ -f {TOOLCHAIN_MARK} ]; then echo already; exit 0; fi
+# The coding tools (decisions 29 and 44). Ubuntu's own packages for the system, the build tools, Python, Java, Docker,
+# and gh; but Node.js, Go, and Rust from their makers, since Ubuntu 24.04's are too old for today's projects (Node 18
+# is past its end of life; Rust 1.75 can't build many crates): the newest Node LTS and Go release, each checked against
+# its published SHA-256, and rustup's stable Rust for the user the coder runs as. Then uv and ruff for Python, a
+# browser's system libraries for projects' end-to-end tests (Playwright fetches the browser itself, per project), and
+# Docker usable without sudo.
+TOOLCHAIN = ("git build-essential pkg-config libssl-dev ca-certificates curl wget unzip zip xz-utils jq ripgrep "
+             "fd-find tree file tmux sqlite3 shellcheck python3 python3-dev python3-venv python3-pip pipx "
+             "default-jdk-headless maven docker.io docker-compose-v2 docker-buildx gh")
+TOOLCHAIN_MARK = "/var/lib/qwen/toolchain-2"  # a new list gets a new number, so every workbench is equipped again
+CODER = "ubuntu"  # the workbench's user, who NOCA's terminal service runs commands as
+EQUIP = r"""set -euo pipefail
+mark=@MARK@
+if [ -f "$mark" ]; then echo already; exit 0; fi
 export DEBIAN_FRONTEND=noninteractive
+arch="$(dpkg --print-architecture)"  # arm64 on Apple silicon
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
 apt-get update -q
-apt-get install -y -q --no-install-recommends {TOOLCHAIN}
-usermod -aG docker ubuntu 2>/dev/null || true
-corepack enable 2>/dev/null || true
-mkdir -p "$(dirname {TOOLCHAIN_MARK})" && date -u > {TOOLCHAIN_MARK}
-echo installed"""
+apt-get install -y -q --no-install-recommends @TOOLS@
+systemctl enable --now docker >/dev/null 2>&1 || true
+usermod -aG docker @USER@ 2>/dev/null || true
+git config --system init.defaultBranch main
+
+# Node.js: the newest LTS release, checked against nodejs.org's SHA-256 list.
+node_arch="$arch"; [ "$arch" = amd64 ] && node_arch=x64
+node="$(curl -fsSL https://nodejs.org/dist/index.json | jq -r '[.[] | select(.lts != false)][0].version')"
+file="node-$node-linux-$node_arch.tar.xz"
+curl -fsSL -o "$work/$file" "https://nodejs.org/dist/$node/$file"
+curl -fsSL "https://nodejs.org/dist/$node/SHASUMS256.txt" | grep "  $file\$" | (cd "$work" && sha256sum -c --quiet -)
+tar -xJf "$work/$file" -C /usr/local --strip-components=1 --no-same-owner \
+  --exclude=CHANGELOG.md --exclude=README.md --exclude=LICENSE
+if command -v corepack >/dev/null; then corepack enable; else npm install -g --silent pnpm yarn; fi
+
+# Go: the newest stable release, checked against go.dev's SHA-256.
+read -r go_file go_sum < <(curl -fsSL 'https://go.dev/dl/?mode=json' | jq -r --arg a "$arch" \
+  '[.[] | select(.stable)][0].files[] | select(.os == "linux" and .arch == $a and .kind == "archive")
+   | "\(.filename) \(.sha256)"')
+curl -fsSL -o "$work/$go_file" "https://go.dev/dl/$go_file"
+echo "$go_sum  $work/$go_file" | sha256sum -c --quiet -
+rm -rf /usr/local/go && tar -xzf "$work/$go_file" -C /usr/local
+ln -sf /usr/local/go/bin/go /usr/local/go/bin/gofmt /usr/local/bin/
+sudo -u @USER@ -H /usr/local/bin/go env -w GOTOOLCHAIN=auto  # a project asking for a newer Go fetches it
+
+# Rust: rustup's stable toolchain, for the user the coder runs as, on everyone's PATH.
+sudo -u @USER@ -H sh -c 'curl --proto "=https" --tlsv1.2 -fsSL https://sh.rustup.rs |
+  sh -s -- -y -q --no-modify-path --profile minimal --default-toolchain stable -c rustfmt -c clippy'
+for tool in cargo rustc rustup rustfmt rustdoc cargo-clippy clippy-driver cargo-fmt; do
+  if [ -e "/home/@USER@/.cargo/bin/$tool" ]; then ln -sf "/home/@USER@/.cargo/bin/$tool" /usr/local/bin/; fi
+done
+
+# Python: uv and ruff, for every project.
+for tool in uv ruff; do
+  PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/usr/local/bin pipx install --force "$tool" >/dev/null
+done
+
+# A browser's system libraries, for end-to-end tests (Playwright downloads its browser per project).
+npx -y playwright@latest install-deps chromium >/dev/null 2>&1 || echo "note: the browser libraries didn't install"
+
+mkdir -p "$(dirname "$mark")" && date -u > "$mark"
+echo installed""".replace("@MARK@", TOOLCHAIN_MARK).replace("@TOOLS@", TOOLCHAIN).replace("@USER@", CODER)
 
 
 class TargetError(RuntimeError):
@@ -134,6 +182,10 @@ class Targets:
         if not self.power_off(self._workbench(target)):
             raise TargetError("The workbench didn't shut down within a few minutes; try Stop again.")
 
+    def workbench(self, target: str = "workbench") -> str:
+        """The workbench VM's name, for ``target`` "workbench"; raises TargetError when there's none."""
+        return self._workbench(target)
+
     def _workbench(self, target: str) -> str:
         if target != "workbench":
             raise TargetError("Only the workbench VM can be started and stopped from here.")
@@ -147,12 +199,19 @@ class Targets:
         return self.multipass("exec", name, "--", "test", "-f", TOOLCHAIN_MARK, timeout=60).ok
 
     def equip(self, name: str) -> str:
-        """Install the coding tools in the workbench, once (Ubuntu's own packages, as root, through Multipass):
-        "installed", or "already there" when this version's marker is present."""
+        """Install the coding tools in the workbench, once (as root, through Multipass): "installed", or "already
+        there" when this version's marker is present. After an install, NOCA's services start again, so the terminal
+        the coder uses is in the docker group it was just added to (a process keeps the groups it began with)."""
         done = self.multipass("exec", name, "--", "sudo", "bash", "-c", EQUIP, timeout=2400)
         if not done.ok:
             raise TargetError(f"The workbench's coding tools didn't install: {done.last_line()}")
-        return "already there" if "already" in done.out.split() else "installed"
+        if "already" in done.out.split():
+            return "already there"
+        restarted = self.noca.call("vm", "services", "restart", name, timeout=600, check=False)
+        if not restarted.ok:
+            log.warning("NOCA's services on %s didn't restart after the tools went in (%s); Docker needs sudo until "
+                        "they do.", name, restarted.last_line())
+        return "installed"
 
     # Ready ------------------------------------------------------------------------------------------------------
     def docker_ready(self) -> None:
@@ -167,13 +226,18 @@ class Targets:
             if not started.ok and not self._run([colima, "status"], timeout=30).ok:
                 raise TargetError(f"Colima (Docker for NOCA's sandboxes) didn't start: {started.last_line()}")
 
-    def ready(self, name: str, *, vm: bool = True) -> None:
-        """``name`` running (when it's a VM) with NOCA's services up; raises ``TargetError`` saying what isn't."""
-        self.docker_ready()
-        if vm and self.vm_info(name).get("state") != "running":
+    def boot(self, name: str) -> None:
+        """The VM running (its desktop and noVNC come up with it); raises ``TargetError`` when it won't start."""
+        if self.vm_info(name).get("state") != "running":
             done = self.multipass("start", name, timeout=600)
             if not done.ok:
                 raise TargetError(f"The workbench {name} didn't start: {done.last_line()}")
+
+    def ready(self, name: str, *, vm: bool = True) -> None:
+        """``name`` running (when it's a VM) with NOCA's services up; raises ``TargetError`` saying what isn't."""
+        self.docker_ready()
+        if vm:
+            self.boot(name)
         try:
             self.noca.services_start(name)
         except NocaError as exc:

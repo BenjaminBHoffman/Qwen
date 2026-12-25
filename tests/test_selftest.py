@@ -36,6 +36,18 @@ def tone(seconds: float = 1.0, loud: float = 0.4) -> bytes:
     return buffer.getvalue()
 
 
+def answer(body: dict) -> dict:
+    """The model: "Ready." to the self-test's question, and a short or long answer as the Length slider says."""
+    system = next((m["content"] for m in body.get("messages", []) if m.get("role") == "system"), "")
+    text = "Ready."
+    if "all the way to Brief" in system:
+        text = "It's an illusion."
+    elif "all the way to Thorough" in system:
+        text = ("It's an illusion: near the horizon your brain compares the moon with trees and buildings and judges "
+                "it farther away, so it reads as bigger, though its size in the sky barely changes.")
+    return {"choices": [{"message": {"content": text}, "finish_reason": "stop"}], "usage": {"completion_tokens": 2}}
+
+
 class FakeLookup:
     """The web as the brain sees it: Open-Meteo, ESPN, and SearXNG answering (or not), and Obscura installed."""
 
@@ -99,8 +111,7 @@ class SelfTestTests(TempHome):
         self.home.new_token()
         self.server = api.build(self.core)
         self.server.start()
-        self.llama = FakeLlama(lambda body: {"choices": [{"message": {"content": "Ready."}, "finish_reason": "stop"}],
-                                             "usage": {"completion_tokens": 2}})
+        self.llama = FakeLlama(answer)
         self.said: list[str] = []
 
     def tearDown(self):
@@ -123,7 +134,7 @@ class SelfTestTests(TempHome):
         self.assertEqual(self.selftest().run(), 0)
         names = [line.split(":")[0][5:] for line in self.lines("ok")]
         self.assertEqual(names, ["Qwen's core", "What the app reads", "Who Qwen answers", "Brain core (Qwen4)",
-                                 "Orchestration core (Glimmer)", "Qwen's voice",
+                                 "The Customize sliders, on Qwen4", "Orchestration core (Glimmer)", "Qwen's voice",
                                  "Speech recognition (Qwen's own voice, through the recognizer)",
                                  "Saying its own name", "Hearing its own name (said in Qwen's voice)",
                                  "This Mac's speakers",
@@ -133,10 +144,12 @@ class SelfTestTests(TempHome):
                                  "A command in the workbench, through NOCA",
                                  "Files in the workbench (written, then read back)",
                                  "Copying from the workbench to the Mac (delivery)", "The workbench's coding tools",
+                                 "Building and testing in the workbench",
                                  "A long command (run in the background, then polled)",
                                  "NOCA's router, from the sandbox", "This Mac, as a NOCA target", "The Qwen app"])
         self.assertIn("Everything Qwen uses works.", self.said[-1])
-        self.assertTrue(any("all 6 answers decode as the app expects" in line for line in self.said))
+        self.assertTrue(any("3 words at Brief, 33 at Thorough" in line for line in self.said))
+        self.assertTrue(any("all 8 answers decode as the app expects" in line for line in self.said))
         self.assertTrue(any("1.5 s of speech at 24000 Hz" in line for line in self.said))
         self.assertTrue(any("played it on MacBook Pro Speakers" in line for line in self.said))
         self.assertEqual(len(self.bench.played), 1)
@@ -148,6 +161,16 @@ class SelfTestTests(TempHome):
         self.assertFalse((self.bench.tmp / "qwen-selftest").exists(), "the workbench's scratch folder is removed")
         self.assertEqual([line[5:].split(":")[0] for line in self.lines("note")],
                          ["Speech on the Neural Engine"])  # nothing answers on speech-server's port here
+
+    def test_a_brain_that_ignores_the_sliders_is_a_fix_and_shows_both_answers(self):
+        self.llama.reply = lambda body: {"choices": [{"message": {"content": "The moon is big."},
+                                                      "finish_reason": "stop"}]}
+        self.selftest(quick=False).run()
+        self.assertTrue(self.lines("FIX  The Customize sliders, on Qwen4: 4 words at Brief, 4 at Thorough: the "
+                                   "slider didn't change the answer"))
+        self.assertTrue(any('Brief: "The moon is big."' in line for line in self.said))
+        sent = next(b for b in self.llama.bodies if b["messages"][0]["role"] == "system")["messages"][0]["content"]
+        self.assertIn("Length: all the way to Brief (one short sentence, always).", sent)
 
     def test_without_the_core_the_workbench_is_still_checked(self):
         self.server.stop()
@@ -226,6 +249,16 @@ class SelfTestTests(TempHome):
         self.bench.tools_missing = ["cargo", "gh"]
         self.selftest(quick=True).run()
         self.assertTrue(self.lines("FIX  The workbench's coding tools: missing cargo, gh"))
+        self.assertTrue(any("qwenbot noca equip" in line for line in self.said))
+
+    def test_each_language_is_built_and_tested_in_the_workbench(self):
+        self.selftest(quick=False).run()
+        self.assertTrue(any("Python, Node v26.4.1, Go, Rust, Java, and Docker each built and tested" in line
+                            for line in self.lines("ok")))
+        self.bench.builds_failing = ["rust", "docker"]
+        self.said.clear()
+        self.selftest(quick=False).run()
+        self.assertTrue(self.lines("FIX  Building and testing in the workbench: Rust, Docker didn't build or test"))
         self.assertTrue(any("qwenbot noca equip" in line for line in self.said))
 
     def test_a_lookup_that_doesnt_answer_is_named(self):

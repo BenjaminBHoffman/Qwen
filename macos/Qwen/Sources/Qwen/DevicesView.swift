@@ -118,8 +118,8 @@ struct TargetRow: View {
                     } else if target.state == "stopped" {
                         Button("Start") { model.target(target.id, "start") }
                     }
-                    if let link = target.desktopUrl, let url = URL(string: link), !link.isEmpty {
-                        Button("Watch its desktop") { NSWorkspace.shared.open(url) }
+                    if target.state != "not set up" && target.state != "missing" {
+                        Button("View workspace") { model.openWorkspace() }  // in Qwen's own window
                     }
                 }
                 .controlSize(.small)

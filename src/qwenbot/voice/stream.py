@@ -21,13 +21,19 @@ Guarantees:
   Sending 16 kHz already (the app's converter does it best) skips the conversion.
 - The room's noise is measured on the stream's first 300 ms (the quietest of it, so speech then can't deafen the
   detector; and capped) and followed while nobody speaks. A turn starts when speech has been heard over that noise
-  for 60 ms, and keeps the 300 ms before it, so the first syllable isn't lost. It ends after quiet that adapts:
-  550 ms after a short answer, rising with the length of what was said to a second, and a second whenever the words
-  so far end mid-thought ("and", "so", "um"). A turn is 30 s at most. Times are the audio's own, so the detector
-  doesn't depend on how fast messages arrive.
-- While Qwen thinks or speaks, the owner talking over it stops it: louder than usual (the app's echo cancellation
-  takes most of Qwen's voice out, not all of it), for 120 ms. The turn is cancelled, the app is told to stop
-  playing at once, and what the owner says is the next turn (Q-CONV6).
+  for 60 ms, and keeps the half second before it, so the first syllable isn't lost. It ends after quiet that adapts
+  (``voice.patience``, decision 40): with "normal", 700 ms after a short answer, rising with the length of what was
+  said to 1.6 s, and the most whenever the words so far end mid-thought ("and", "so", "um"). Smart Turn is asked
+  once a pause begins, later in a longer turn, and must be surer to end a long one. A turn is
+  ``voice.longest_turn_seconds`` at most (two minutes). Times are the audio's own, so the detector doesn't depend on
+  how fast messages arrive.
+- While Qwen speaks, the owner talking over it stops it: louder than usual (the app's echo cancellation takes most of
+  Qwen's voice out, not all of it), for 120 ms. The turn is cancelled, the app is told to stop playing at once, and
+  what the owner says is the next turn (Q-CONV6). While Qwen only thinks, nothing plays, so the usual bar applies.
+- A turn that ended too soon is continued (decision 40): if the owner speaks again while Qwen is still thinking about
+  their turn, before it has said anything, the answer is dropped at once and what they add joins the turn, which is
+  answered whole; within a few seconds of its end, while Qwen has begun to answer, the same, once the words show it
+  isn't Qwen's own voice. Nothing they said is lost, and a sound that turns out not to be words restarts the turn.
 - Turns are taken only while Qwen is awake; otherwise the audio is dropped, and the app is told the state, so speech
   in the room never wakes Qwen (only the wake phrase or the Wake button does, Q-LIFE2).
 - Nothing waits without limit: recognition runs on the engine's thread with a bounded backlog, a turn runs on its own
@@ -58,8 +64,11 @@ from .wsproto import BINARY, TEXT, WebSocket, WebSocketError
 log = logging.getLogger(__name__)
 
 RATE = 16_000
-TURN_AUDIO_MOST = RATE * 2 * 30
+LONGEST_TURN = 120.0  # seconds (voice.longest_turn_seconds)
+TURN_AUDIO_MOST = int(RATE * 2 * LONGEST_TURN)
 FRAME_MS = 20
+CONTINUE_SECONDS = 4.0  # after a turn ends, speech while Qwen has begun answering may still continue it
+THINKING_CONTINUE_SECONDS = 20.0  # while Qwen thinks and has said nothing yet, speech continues the turn
 FRAME_BYTES = RATE * FRAME_MS // 1000 * 2
 CONTINUING = frozenset(("and", "but", "so", "or", "because", "um", "uh", "er", "like", "the", "a", "an", "to", "with",
                         "if", "then", "when", "that", "which"))
@@ -134,21 +143,38 @@ def level(frame: bytes) -> float:
 
 
 # How soft a voice starts a turn (voice.sensitivity): the loudness it must reach over the room's noise, and at least.
-SENSITIVITY = {"low": {"floor": 0.006, "factor": 3.0}, "normal": {"floor": 0.004, "factor": 2.2},
-               "high": {"floor": 0.003, "factor": 1.7}}
+SENSITIVITY = {"low": {"floor": 0.006, "factor": 3.0}, "normal": {"floor": 0.0035, "factor": 2.0},
+               "high": {"floor": 0.0025, "factor": 1.6}}
+# How long Qwen waits before deciding the owner has finished (voice.patience, decision 40): the quiet that ends a
+# turn (``quiet_min`` after a short answer, rising ``per_ms`` for each millisecond said, to ``quiet_max``); when Smart
+# Turn is first asked (``early_ms`` into a pause after a short answer, rising a tenth of what was said, to
+# ``early_most``); how sure it must be to end a turn longer than LONG_TURN_MS (``sure``; 0.5 for a short one); and how
+# long its "not finished" waits (``vetoed_ms``). "quick" is how it was before.
+PATIENCE = {
+    "quick": {"quiet_min": 550, "quiet_max": 1000, "per_ms": 0.1, "early_ms": 260, "early_most": 260, "sure": 0.5,
+              "vetoed_ms": 2000},
+    "normal": {"quiet_min": 700, "quiet_max": 1600, "per_ms": 0.15, "early_ms": 260, "early_most": 700, "sure": 0.75,
+               "vetoed_ms": 3000},
+    "patient": {"quiet_min": 900, "quiet_max": 2400, "per_ms": 0.2, "early_ms": 300, "early_most": 1000,
+                "sure": 0.85, "vetoed_ms": 4000},
+}
+LONG_TURN_MS = 2500
 
 
 class TurnDetector:
     """Finds the owner's turns in 20 ms frames (see the module): ``frame`` returns "start", "end", or ""."""
 
     def __init__(self, *, floor: float = 0.006, factor: float = 3.0, onset_ms: int = 60, barge_ms: int = 120,
-                 barge_factor: float = 2.0, quiet_min: int = 550, quiet_max: int = 1000, per_ms: float = 0.1,
-                 most_ms: int = 30_000, calibrate_ms: int = 300, most_noise: float = 0.033, smart: bool = False,
-                 early_ms: int = 260, vetoed_ms: int = 2000, min_speech_ms: int = 400) -> None:
-        # Smart Turn (voice/turn.py): with ``smart``, a pause of ``early_ms`` after at least ``min_speech_ms`` of
-        # speech returns "pause" once, so the session can ask whether the turn is finished; ``veto`` (not
-        # finished) then waits up to ``vetoed_ms`` of silence instead of the usual ``quiet_needed``.
+                 barge_factor: float = 2.0, quiet_min: int = 700, quiet_max: int = 1600, per_ms: float = 0.15,
+                 most_ms: int = int(LONGEST_TURN * 1000), calibrate_ms: int = 300, most_noise: float = 0.033,
+                 smart: bool = False, early_ms: int = 260, early_most: int = 700, sure: float = 0.75,
+                 vetoed_ms: int = 3000, min_speech_ms: int = 400) -> None:
+        # Smart Turn (voice/turn.py): with ``smart``, a pause of ``early`` (``early_ms`` after a short answer, later
+        # after a long one, up to ``early_most``) after at least ``min_speech_ms`` of speech returns "pause" once, so
+        # the session can ask whether the turn is finished (``sure_needed``); ``veto`` (not finished) then waits up to
+        # ``vetoed_ms`` of silence instead of the usual ``quiet_needed``.
         self.smart, self.early_ms, self.vetoed_ms, self.min_speech_ms = smart, early_ms, vetoed_ms, min_speech_ms
+        self.early_most, self.sure = max(early_ms, early_most), sure
         self._asked = self._vetoed = False
         self.floor, self.factor, self.onset_ms, self.barge_ms = floor, factor, onset_ms, barge_ms
         self.barge_factor, self.quiet_min, self.quiet_max, self.per_ms = barge_factor, quiet_min, quiet_max, per_ms
@@ -195,11 +221,19 @@ class TurnDetector:
         if self._quiet_run >= needed or self._turn_ms >= self.most_ms:
             self.finish()
             return "end"
-        if (self.smart and not self._asked and self._quiet_run >= self.early_ms
+        if (self.smart and not self._asked and self._quiet_run >= self.early()
                 and self._last_loud >= self.min_speech_ms):
             self._asked = True
             return "pause"
         return ""
+
+    def early(self) -> float:
+        """How far into a pause Smart Turn is asked: soon after a short answer, later in a long command."""
+        return min(float(self.early_most), self.early_ms + self._last_loud * 0.1)
+
+    def sure_needed(self) -> float:
+        """How sure Smart Turn must be that the turn is finished: more so for a long one, which pauses mid-thought."""
+        return self.sure if self._last_loud >= LONG_TURN_MS else 0.5
 
     def veto(self) -> None:
         """Smart Turn says the speaker isn't finished: wait longer before ending this turn."""
@@ -218,6 +252,19 @@ class TurnDetector:
         return min(float(self.quiet_max), self.quiet_min + self._last_loud * self.per_ms)
 
 
+
+
+@dataclass
+class _Asked:
+    """The owner's last turn being answered, so that more of it, said a moment later, can join it (decision 40)."""
+
+    text: str
+    audio: bytes
+    follow_up: bool
+    typed: bool
+    ended: float  # when their turn ended, on the session's clock
+    spoke: bool = False  # Qwen has begun saying its answer
+    held_until: float = 0.0  # "wait", "hold on" while it thought: what comes next, until then, still continues it
 
 
 @dataclass
@@ -245,8 +292,15 @@ class AudioSession:
                  detector: TurnDetector | None = None) -> None:
         self.server, self.socket, self.clock = server, socket, clock
         level = str(self._voice("sensitivity", "normal"))
+        patience = str(self._voice("patience", "normal"))
+        self.longest = max(10.0, float(self._voice("longest_turn_seconds", LONGEST_TURN) or LONGEST_TURN))
         self.detector = detector or TurnDetector(smart=bool(getattr(server, "smart_turn_ready", False)),
-                                                 **SENSITIVITY.get(level, SENSITIVITY["normal"]))
+                                                 most_ms=int(self.longest * 1000),
+                                                 **SENSITIVITY.get(level, SENSITIVITY["normal"]),
+                                                 **PATIENCE.get(patience, PATIENCE["normal"]))
+        self._most_bytes = int(RATE * 2 * self.longest)
+        self._asked: _Asked | None = None  # the owner's last turn, while it can still be continued
+        self._continuing: _Asked | None = None  # the turn the speech being heard continues
         self._missed: tuple[float, str, list[str]] | None = None  # a call that wasn't heard as one (_learn)
         self._turn_pcm = bytearray()
         self.resampler: Resampler | None = None
@@ -356,15 +410,15 @@ class AudioSession:
         with self._lock:
             if getattr(self.server, "transcriber", None) is None:
                 return
-            guarded = self._busy()
-            event = self.detector.frame(level(frame), guarded=guarded, words=self._partial)
+            speaking = self._busy_speaking()  # the louder bar is for Qwen's own voice, heard back: only while it plays
+            event = self.detector.frame(level(frame), guarded=speaking, words=self._partial)
             if self._hearing is None:
                 self._preroll.append(frame)
                 if event == "start":  # talking over Qwen stops it only once the words say so (_decide)
-                    self._begin_hearing(barge=guarded)
+                    self._begin_hearing(barge=speaking or self._thinking())
                 return
             self._hearing.add(frame)
-            if len(self._turn_pcm) < TURN_AUDIO_MOST:
+            if len(self._turn_pcm) < self._most_bytes:
                 self._turn_pcm += frame
             self._heard_ms += FRAME_MS
             if self._heard_ms % self.partial_every_ms == 0:
@@ -380,12 +434,15 @@ class AudioSession:
                 self._end_hearing()
 
     def _turn_finished(self) -> bool | None:
-        """Smart Turn's view of the turn so far: True (answer now), False (wait longer), None (can't tell)."""
-        judge = getattr(self.server, "turn_finished", None)
-        if judge is None:
-            return None
+        """Smart Turn's view of the turn so far: True (answer now), False (wait longer), None (can't tell). A long
+        turn must be surer (TurnDetector.sure_needed), since a long command pauses mid-thought."""
         try:
-            return judge(bytes(self._turn_pcm))
+            chance = getattr(self.server, "turn_probability", None)
+            if callable(chance):
+                probability = chance(bytes(self._turn_pcm))
+                return None if probability is None else probability >= self.detector.sure_needed()
+            judge = getattr(self.server, "turn_finished", None)
+            return judge(bytes(self._turn_pcm)) if judge is not None else None
         except Exception:
             log.exception("Smart Turn failed; this turn ends on silence")
             return None
@@ -399,12 +456,19 @@ class AudioSession:
             return
         self._heard_ms, self._partial, self._shown = 0, "", False
         self._barge, self._conversation = barge, self._in_conversation()  # judged as the turn began
+        self._continuing = self._continues()
+        if self._continuing is not None:
+            self._conversation = True  # the owner is finishing what they asked: their words show at once
+            if not self._continuing.spoke:  # Qwen hasn't said a word yet: let them finish before it answers
+                self._cancel_turn(superseded=True)
+                self._send({"type": "stop"})
+                self._barge = False
         self._turn_pcm = bytearray()
         for kept in self._preroll:
             self._hearing.add(kept)
             self._turn_pcm += kept
         self._preroll.clear()
-        if self._conversation and not barge:
+        if self._conversation and not self._barge:
             self._set_state("hearing")
 
     def _show_partial(self) -> None:
@@ -413,7 +477,8 @@ class AudioSession:
         if not partial or partial == self._partial:
             return
         self._partial = partial
-        if self._conversation or self._addressing().named(partial) is not None:
+        addressing = self._addressing()
+        if self._conversation or addressing.named(partial) is not None or addressing.mentioned(partial):
             if not self._barge:
                 self._set_state("hearing")
             self._shown = True
@@ -423,7 +488,8 @@ class AudioSession:
         hearing, self._hearing = self._hearing, None
         audio, self._turn_pcm = bytes(self._turn_pcm), bytearray()
         barge, conversation = self._barge, self._conversation
-        if not conversation and not barge and self._heard_ms < self.shortest_ms:
+        continuing, self._continuing = self._continuing, None
+        if continuing is None and not conversation and not barge and self._heard_ms < self.shortest_ms:
             hearing.cancel()
             self._dismiss()
             return
@@ -433,6 +499,9 @@ class AudioSession:
         except Exception:
             log.exception("Recognizing a turn failed")
             text = ""
+        if continuing is not None:
+            self._continue(continuing, text, audio, barge=barge, recognized_ms=(self.clock() - began) * 1000)
+            return
         kind = self._decide(text, conversation=conversation, barge=barge)
         if kind == "ignore":
             self._dismiss(text)
@@ -443,6 +512,7 @@ class AudioSession:
             unrest = getattr(self.server, "unrest", None)
             if callable(unrest) and kind != "end":
                 unrest()
+        if kind in ("named", "wake", "stop", "end", "follow_up"):
             text = self._addressing().canonical(text, spellings=self._voice("name_sounds_like", ()))
         self._send({"type": "heard", "text": text, "final": True})
         if kind == "end":
@@ -494,6 +564,8 @@ class AudioSession:
         if barge:
             return "ignore"
         needs_name = bool(self._voice("needs_name", True))
+        if needs_name and addressing.mentioned(text):  # the name as an aside: the brain may find it wasn't for Qwen
+            return "follow_up"
         if conversation:
             return "follow_up" if needs_name else "named"
         lifecycle = getattr(self.server, "lifecycle", None)
@@ -517,6 +589,58 @@ class AudioSession:
         if callable(learn):
             learn(missed[1])
 
+    def _continues(self) -> _Asked | None:
+        """The owner's turn that this speech goes on with, if any (decision 40): Qwen is still thinking about it and
+        hasn't said a word, or the owner asked it to wait, or it began answering only a moment ago."""
+        asked = self._asked
+        if asked is None or asked.typed:
+            return None
+        now = self.clock()
+        if asked.held_until > now:
+            return asked
+        since = now - asked.ended
+        if self._thinking() and not asked.spoke and since <= THINKING_CONTINUE_SECONDS:
+            return asked
+        if self._busy_speaking() and since <= CONTINUE_SECONDS:
+            return asked
+        return None
+
+    def _continue(self, asked: _Asked, text: str, audio: bytes, *, barge: bool, recognized_ms: float) -> None:
+        """More of the owner's turn, heard after it ended: answered together with it (see the module)."""
+        addressing = self._addressing()
+        words = " ".join(text.split())
+        if barge and (not words or addressing.echo(words, self._recent)):
+            self._dismiss(text)  # Qwen's own voice, or a sound: it carries on
+            return
+        if not words:  # a cough or a click while it thought: the turn goes on as it was
+            self._start_turn(asked.text, audio=asked.audio, follow_up=asked.follow_up, continues=asked.text)
+            return
+        kind = self._decide(words, conversation=True, barge=False)
+        if kind == "end":  # "never mind": the whole of it is dropped
+            self._send({"type": "heard", "text": words, "final": True})
+            self._asked = None
+            self._end_conversation()
+            return
+        if kind == "stop":
+            if barge:  # "stop" while Qwen answers: it stops, as ever
+                self._asked = None
+                self._interrupt()
+            else:  # "wait", "hold on" while it thought: what comes next still continues the turn
+                asked.held_until = self.clock() + 15.0
+                self._asked = asked
+            self._listen_until = max(self._listen_until, self.clock() + max(15.0, self._follow_up()))
+            self._set_state(self._idle_state())
+            return
+        rest = addressing.named(words)
+        added = words if rest is None else rest
+        merged = addressing.canonical(f"{asked.text} {added}".strip(), spellings=self._voice("name_sounds_like", ()))
+        self._send({"type": "heard", "text": merged, "final": True})
+        log.info("The owner went on after their turn ended; answering all of it.")
+        if barge:
+            self._interrupt(superseded=True)
+        self._start_turn(merged, recognized_ms=recognized_ms, audio=asked.audio + audio, follow_up=asked.follow_up,
+                         continues=asked.text)
+
     def _noted_interruption(self) -> None:
         interrupted = getattr(self.server, "interrupted", None)
         if callable(interrupted):
@@ -528,6 +652,9 @@ class AudioSession:
         self._listen_until = 0.0
         self._waiting = deque(item for item in self._waiting if item[1].kind != "listen")
         log.info("The owner ended the conversation.")
+        over = getattr(self.server, "conversation_over", None)
+        if callable(over):  # what was asked for this conversation alone ends with it (grow.py)
+            over()
         self._set_state(self._idle_state())
 
     def _dismiss(self, text: str = "") -> None:
@@ -548,23 +675,29 @@ class AudioSession:
 
     # The turn ----------------------------------------------------------------------------------------------------
     def _start_turn(self, text: str, *, recognized_ms: float | None = None, typed: bool = False,
-                    audio: bytes = b"", follow_up: bool = False) -> None:
+                    audio: bytes = b"", follow_up: bool = False, continues: str = "") -> None:
+        """Answer a turn. ``continues``: the turn it goes on with, which it replaces (decision 40)."""
         self._cancel_turn()
         cancel = threading.Event()
+        asked = _Asked(text, audio, follow_up, typed, self.clock())
         worker = threading.Thread(target=self._answer, args=(text, cancel, recognized_ms, typed, audio, follow_up),
-                                  name="audio-turn", daemon=True)
+                                  kwargs={"asked": asked, "continues": continues}, name="audio-turn", daemon=True)
         self._turn = (worker, cancel)
+        self._asked = asked
         self._set_state("thinking")
         worker.start()
 
     def _answer(self, text: str, cancel: threading.Event, recognized_ms: float | None, typed: bool,
-                audio: bytes = b"", follow_up: bool = False) -> None:
+                audio: bytes = b"", follow_up: bool = False, *, asked: _Asked | None = None,
+                continues: str = "") -> None:
         options: dict[str, Any] = {"spoken": not typed, "device": None, "recognized_ms": recognized_ms,
                                    "cancel": cancel}
         if audio:
             options["audio"] = audio
         if follow_up:
             options["follow_up"] = True
+        if continues:
+            options["continues"] = continues
         events = self.server.converse_stream(text, **options)
         spoke = ended = False
         try:
@@ -573,10 +706,14 @@ class AudioSession:
                     break
                 if event["type"] == "say":
                     spoke = self._speak(event["text"], cancel) is not None or spoke
+                    if spoke and asked is not None:
+                        asked.spoke = True  # its answer has begun: talking now is talking over it
                 elif event["type"] == "reply":
                     self._send({"type": "reply", "say": event["say"], "show": event["show"]})
                     for sentence in _sentences(event["say"]):
                         spoke = self._speak(sentence, cancel) is not None or spoke
+                    if spoke and asked is not None:
+                        asked.spoke = True
                 elif event["type"] == "silent":  # heard in the conversation, but not meant for Qwen
                     self._send({"type": "heard", "text": "", "final": True})
                 elif event["type"] == "done":
@@ -589,9 +726,10 @@ class AudioSession:
         with self._lock:
             if ended:  # the brain closed the conversation (end_conversation, take_a_break)
                 self._listen_until = 0.0
-            elif spoke and not cancel.is_set():  # the conversation stays open a few seconds after Qwen speaks
-                self._listen_until = max(self._listen_until,
-                                         max(self._playing_until, self.clock()) + self._follow_up())
+            elif spoke and not cancel.is_set():  # the conversation stays open a few seconds after Qwen speaks,
+                asked_back = bool(self._recent) and self._recent[-1].rstrip().endswith("?")  # longer after a question
+                linger = self._follow_up() * (2 if asked_back else 1)
+                self._listen_until = max(self._listen_until, max(self._playing_until, self.clock()) + linger)
             if not cancel.is_set() and self._hearing is None:
                 self._set_state("speaking" if self._busy_speaking() else self._idle_state())
 
@@ -614,14 +752,18 @@ class AudioSession:
                 self._safe_send(audio)
         return number, seconds
 
-    def _interrupt(self) -> None:
+    def _interrupt(self, *, superseded: bool = False) -> None:
         """The owner talked over Qwen, or pressed Stop: the turn stops, and the app stops playing at once."""
-        self._cancel_turn()
+        self._cancel_turn(superseded=superseded)
         self._playing_until = 0.0
         self._send({"type": "stop"})
 
-    def _cancel_turn(self) -> None:
+    def _cancel_turn(self, *, superseded: bool = False) -> None:
+        """Stop the answer being made. ``superseded``: a fuller version of the turn replaces it, so the brain keeps
+        no memory of this one (brain.py)."""
         if self._turn is not None:
+            if superseded:
+                self._turn[1].superseded = True  # type: ignore[attr-defined]
             self._turn[1].set()
             self._turn = None
 
@@ -722,6 +864,10 @@ class AudioSession:
 
     def _busy_speaking(self) -> bool:
         return self.clock() < self._playing_until
+
+    def _thinking(self) -> bool:
+        """An answer is being made and nothing of it plays yet."""
+        return self._turn is not None and self._turn[0].is_alive() and not self._busy_speaking()
 
     def _in_conversation(self) -> bool:
         """A conversation is open (Qwen spoke a moment ago, asked something, or was just woken): no name needed."""

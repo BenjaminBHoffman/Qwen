@@ -168,11 +168,13 @@ class VoiceIDTests(TempHome):
 class SmartTurnTests(unittest.TestCase):
     def test_the_detector_asks_at_a_pause_and_waits_longer_after_a_veto(self):
         detector = TurnDetector(smart=True, calibrate_ms=0)
-        events = [detector.frame(0.2) for _ in range(40)] + [detector.frame(0.0) for _ in range(13)]
+        speech = [detector.frame(0.2) for _ in range(40)]  # 800 ms said: asked 260 + 80 = 340 ms into the pause
+        events = speech + [detector.frame(0.0) for _ in range(17)]
         self.assertEqual([e for e in events if e], ["start", "pause"])
+        self.assertEqual(events.index("pause") - 40 + 1, 17)
         detector.veto()
-        more = [detector.frame(0.0) for _ in range(100)]
-        self.assertEqual((more.index("end") + 13 + 1) * FRAME_MS, 2000)
+        more = [detector.frame(0.0) for _ in range(200)]
+        self.assertEqual((more.index("end") + 17 + 1) * FRAME_MS, 3000)  # "not finished": up to three seconds
 
     def test_a_short_blip_is_not_asked_about(self):
         detector = TurnDetector(smart=True, calibrate_ms=0)

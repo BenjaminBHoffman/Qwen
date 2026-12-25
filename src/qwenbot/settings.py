@@ -31,6 +31,7 @@ CORNERS = ("top-left", "top-right", "bottom-left", "bottom-right")
 
 
 SENSITIVITIES = ("low", "normal", "high")
+PATIENCES = ("quick", "normal", "patient")
 
 
 class SettingsError(ValueError):
@@ -104,6 +105,7 @@ class Noca:
     vm_cpus: int = 4
     vm_memory_gb: int = 4
     vm_disk_gb: int = 40
+    desktop_port: int = 47650  # where Qwen's tunnel shows the workbench's desktop (noca/desktop.py)
 
 
 @dataclass
@@ -125,6 +127,8 @@ class Voice:
     voice_id_threshold: float = 0.55
     needs_name: bool = True
     sensitivity: str = "normal"  # how soft a voice starts a turn: low, normal, or high (stream.SENSITIVITY)
+    patience: str = "normal"  # how long a pause ends a turn: quick, normal, or patient (stream.PATIENCE)
+    longest_turn_seconds: float = 120.0  # the longest one turn may be
     pronounce: list[str] = field(default_factory=list)  # "Word=Respelling": how the voice should say a name
     name_sounds_like: list[str] = field(default_factory=lambda: list(SOUNDS_LIKE))
 
@@ -160,6 +164,8 @@ class Settings:
             raise SettingsError("name must be 1 to 40 characters.")
         if not 1024 <= self.port <= 65535 or not 1024 <= self.models.gateway_port <= 65535:
             raise SettingsError("port and models.gateway_port must be between 1024 and 65535.")
+        if not 1024 <= self.noca.desktop_port <= 65535:
+            raise SettingsError("noca.desktop_port must be between 1024 and 65535.")
         if not 8 <= self.models.budget_gb <= 512:
             raise SettingsError("models.budget_gb must be between 8 and 512.")
         if self.models.engine not in ENGINES:
@@ -174,6 +180,10 @@ class Settings:
             raise SettingsError("voice.wake_threshold must be between 0 and 1.")
         if self.voice.sensitivity not in SENSITIVITIES:
             raise SettingsError(f"voice.sensitivity must be one of {', '.join(SENSITIVITIES)}.")
+        if self.voice.patience not in PATIENCES:
+            raise SettingsError(f"voice.patience must be one of {', '.join(PATIENCES)}.")
+        if not 10 <= self.voice.longest_turn_seconds <= 300:
+            raise SettingsError("voice.longest_turn_seconds must be between 10 and 300.")
         for role in ("brain", "orchestrator", "coder"):
             model: ModelSettings = getattr(self.models, role)
             if role == "coder" and not self.models.separate_coder:
@@ -362,6 +372,7 @@ def render(s: Settings) -> str:
         f"  workbench_vm: {q(s.noca.workbench_vm)}            # filled in by setup\n"
         f"  mac_target: {q(s.noca.mac_target)}\n"
         f"  mac_approval: {q(s.noca.mac_approval)}   # each_time or once_per_project\n"
+        f"  desktop_port: {s.noca.desktop_port}         # this Mac's port for watching the workbench's desktop\n"
         f"  vm_cpus: {s.noca.vm_cpus}\n  vm_memory_gb: {s.noca.vm_memory_gb}\n  vm_disk_gb: {s.noca.vm_disk_gb}\n"
         "voice:\n"
         f"  engine: {q(s.voice.engine)}      # neural-engine (speech-swift's server) or gpu (in-process)\n"
@@ -378,6 +389,9 @@ def render(s: Settings) -> str:
         f"  design_model: {q(s.voice.design_model)}\n"
         f"  voice_id_threshold: {s.voice.voice_id_threshold:g}   # how close a voice must be to your voiceprint\n"
         f"  sensitivity: {q(s.voice.sensitivity)}     # how soft a voice Qwen hears: low, normal, or high\n"
+        f"  patience: {q(s.voice.patience)}        # how long a pause before Qwen answers: quick, normal, or patient\n"
+        f"  longest_turn_seconds: {s.voice.longest_turn_seconds:g}   # the longest you can speak in one turn (10 to "
+        "300)\n"
         f"  needs_name: {str(s.voice.needs_name).lower()}          # answer only to \"Qwen, ...\", in a conversation, "
         "or with its own updates\n"
         f"  name_sounds_like: [{', '.join(q(name) for name in s.voice.name_sounds_like)}]"

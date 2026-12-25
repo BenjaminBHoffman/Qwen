@@ -29,8 +29,13 @@ struct QwenApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     lazy var model = AppModel()
     lazy var panel = CornerPanelController(model: model)
+    lazy var workspace = WorkspaceController()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        model.onWorkspace = { [weak self] view in
+            guard let self = self else { return }
+            self.workspace.show(view, model: self.model)
+        }
         model.start()
         panel.show()
     }
@@ -88,6 +93,7 @@ final class CornerPanelController: NSObject, NSWindowDelegate {
     private var snapWork: DispatchWorkItem?
     private var placing = false
     private var dragStart: (mouse: NSPoint, origin: NSPoint)?
+    private var screensObserver: NSObjectProtocol?
 
     init(model: AppModel) {
         self.model = model
@@ -115,8 +121,21 @@ final class CornerPanelController: NSObject, NSWindowDelegate {
             made.delegate = self
             let host = NSHostingView(rootView: PanelView(model: model))
             host.wantsLayer = true
+            // The controller alone sizes the window. Found live (December 2026): with SwiftUI's sizes reaching the
+            // window, opening the panel at a bottom corner sometimes grew it past the screen's bottom edge, taking
+            // the orb with it, as the content's size and the frame set here raced.
+            host.sizingOptions = []
             made.contentView = host
             panel = made
+        }
+        if screensObserver == nil {  // a display added, removed, or rearranged, or the Dock moved: placed again
+            let changed = NSApplication.didChangeScreenParametersNotification
+            screensObserver = NotificationCenter.default.addObserver(forName: changed, object: nil,
+                                                                     queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.place(animated: false)
+                }
+            }
         }
         place(animated: false)
         panel?.orderFrontRegardless()
@@ -130,13 +149,19 @@ final class CornerPanelController: NSObject, NSWindowDelegate {
         }
     }
 
+    /// The screen the panel is on: the one holding its center, else the one AppKit says, else the main one.
+    private func display(of panel: NSWindow) -> NSScreen? {
+        let center = CGPoint(x: panel.frame.midX, y: panel.frame.midY)
+        return NSScreen.screens.first { $0.frame.contains(center) } ?? panel.screen ?? NSScreen.main
+    }
+
     func place(animated: Bool) {
-        guard let panel = panel, let screen = panel.screen ?? NSScreen.main else { return }
-        let size = model.expanded ? Self.expanded : Self.compact
-        let origin = model.corner.origin(for: size, in: screen.visibleFrame)
+        guard let panel = panel, let screen = display(of: panel) else { return }
+        let wanted = model.expanded ? Self.expanded : Self.compact
+        let frame = model.corner.frame(for: wanted, in: screen.visibleFrame)  // never past the screen's edges
         placing = true
         panel.hasShadow = model.expanded  // closed, it's the orb alone: no window, so no shadow
-        panel.setFrame(CGRect(origin: origin, size: size), display: true, animate: animated)
+        panel.setFrame(frame, display: true, animate: animated)
         panel.invalidateShadow()
         placing = false
         if model.expanded {
@@ -161,7 +186,7 @@ final class CornerPanelController: NSObject, NSWindowDelegate {
             placing = false
         case .ended:
             dragStart = nil
-            guard let screen = panel.screen ?? NSScreen.main else { return }
+            guard let screen = display(of: panel) else { return }
             model.setCorner(Corner.nearest(to: panel.frame, in: screen.visibleFrame))  // and placed there
         }
     }
@@ -170,7 +195,7 @@ final class CornerPanelController: NSObject, NSWindowDelegate {
         guard !placing, let panel = panel else { return }
         snapWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self = self, let screen = panel.screen ?? NSScreen.main else { return }
+            guard let self = self, let screen = self.display(of: panel) else { return }
             let corner = Corner.nearest(to: panel.frame, in: screen.visibleFrame)
             self.model.setCorner(corner)
             self.place(animated: true)

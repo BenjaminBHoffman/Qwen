@@ -38,6 +38,9 @@ from urllib.parse import quote
 
 from . import appcontract
 from . import settings as settings_module
+from . import traits
+from .agents import prompts
+from .personas import DEFAULT as DEFAULT_PERSONA
 from .agents.workspace import FINISHED, LiteTransport, Workspace, WorkspaceError, _command_result, _field
 from .home import Home
 from .agents.lookup import Lookup
@@ -52,7 +55,33 @@ SCRATCH, FOLDER = "/tmp", "qwen-selftest"  # in the workbench VM
 SAMPLE = "This is how Qwen sounds."
 HEARD = "Please remind me to call my sister about the trip on Friday morning."
 NAME_LINE = "Hey Qwen, what time is it?"
-TOOLS = ("git", "python3", "node", "npm", "go", "cargo", "java", "docker", "gh", "rg", "jq", "sqlite3")
+TOOLS = ("git", "python3", "uv", "ruff", "node", "npm", "go", "cargo", "java", "mvn", "docker", "gh", "rg", "jq",
+         "sqlite3")
+BUILDS = {"python": "Python", "node": "Node", "go": "Go", "rust": "Rust", "java": "Java", "docker": "Docker"}
+# A small project in each language, made and tested in the workbench as the coder would (and Docker without sudo).
+BUILD_CHECK = r"""cd /tmp/qwen-selftest && rm -rf builds && mkdir builds && cd builds
+( mkdir py && cd py && python3 -m venv .venv &&
+  printf 'import unittest\n\n\nclass Sum(unittest.TestCase):\n' > test_sum.py &&
+  printf '    def test(self):\n        self.assertEqual(1 + 1, 2)\n' >> test_sum.py &&
+  .venv/bin/python -m unittest -q 2>/dev/null ) && echo python-ok
+( mkdir js && cd js &&
+  printf "import test from 'node:test';\nimport assert from 'node:assert';\n" > sum.test.mjs &&
+  printf "test('sum', () => assert.equal(1 + 1, 2));\n" >> sum.test.mjs &&
+  node --test sum.test.mjs >/dev/null &&
+  node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)' ) && echo node-ok
+echo "node-version $(node --version 2>/dev/null)"
+( mkdir go && cd go && go mod init example.com/sum >/dev/null 2>&1 &&
+  printf 'package sum\n\nimport "testing"\n\n' > sum_test.go &&
+  printf 'func TestSum(t *testing.T) {\n\tif 1+1 != 2 {\n\t\tt.Fatal("sum")\n\t}\n}\n' >> sum_test.go &&
+  go test ./... >/dev/null 2>&1 ) && echo go-ok
+( cargo new --lib --vcs none -q rs && cd rs && cargo test -q >/dev/null 2>&1 ) && echo rust-ok
+( mkdir java && cd java &&
+  printf 'public class Sum {\n  public static void main(String[] a) {\n' > Sum.java &&
+  printf '    if (1 + 1 != 2) System.exit(1);\n  }\n}\n' >> Sum.java &&
+  java Sum.java >/dev/null ) && echo java-ok
+docker info >/dev/null 2>&1 && echo docker-ok
+cd .. && rm -rf builds
+echo builds-checked"""
 APP_LINE = "This is Qwen's self-test, speaking through the app."
 ADDRESSED = {"Qwen, what's on today?": True, "Hey Gwen, are you there?": True, "I told her about the trip.": False,
              "When I got home, it was raining.": False}
@@ -95,6 +124,7 @@ class SelfTest:
             self.addressing()
             if not self.quick:
                 self.model("brain", "Brain core (Qwen4)")
+                self.dials()
                 self.model("orchestrator", "Orchestration core (Glimmer)")
             self.speech()
             self.voice()
@@ -193,6 +223,42 @@ class SelfTest:
             return
         said = f'"{text[:50]}"' if text else "(still thinking when the test stopped it, which is fine)"
         self.add(title, True, f"answered in {_seconds(seconds)} on {self.engine(role)}: {said}")
+
+    def dials(self) -> None:
+        """Whether the Customize sliders reach the real brain (decision 39): one question, asked with Length all the
+        way to Brief and then all the way to Thorough, in the prompt the brain itself is given, should get the shorter
+        answer at Brief. Only the real model can show that the words it's given change how it talks."""
+        name = "The Customize sliders, on Qwen4"
+        self.progress(f"{name}: asking it one question at opposite settings")
+        persona = prompts.BRAIN.format(name="Qwen", personality=DEFAULT_PERSONA["personality"],
+                                       style=DEFAULT_PERSONA["reply_style"])
+        said: dict[str, str] = {}
+        for end, value in (("Brief", -1.0), ("Thorough", 1.0)):
+            system = prompts.with_traits(persona, traits.lines(traits.clean({"length": value})))
+            body = {"model": "brain", "max_tokens": 500, "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": "Why does the moon look bigger near the horizon?"}]}
+            try:
+                response = net.post_json(f"{self.gateway_url}/v1/chat/completions", body, timeout=900,
+                                         headers={"X-Qwen-Purpose": "self-test"})
+                data = response.json() if response.status == 200 else None
+            except net.NetError as exc:
+                self.add(name, False, f"the model gateway isn't answering ({exc})",
+                         fix="Open the Qwen app; the gateway is part of its core.")
+                return
+            except ValueError:
+                data = None
+            if data is None:
+                self.add(name, False, f"answered {response.status}: {_error(response)}",
+                         fix="See ~/qwen-home/data/logs/model-brain.log.")
+                return
+            message = ((data.get("choices") or [{}])[0] or {}).get("message") or {}
+            said[end] = " ".join(str(message.get("content") or "").split())
+        brief, thorough = len(said["Brief"].split()), len(said["Thorough"].split())
+        ok = 0 < brief < thorough
+        self.add(name, ok, f"{brief} words at Brief, {thorough} at Thorough"
+                 + ("" if ok else ": the slider didn't change the answer"), fix="Paste these lines into the chat.",
+                 notes=[] if ok else [f'Brief: "{said["Brief"][:200]}"', f'Thorough: "{said["Thorough"][:200]}"'])
 
     def engine(self, role: str) -> str:
         response = self._core("GET", "/api/summary")
@@ -419,6 +485,7 @@ class SelfTest:
             self.files(transport, vm)
             self.tools(transport)
             if not self.quick:
+                self.builds(transport)
                 self.long_command(transport)
         finally:
             try:
@@ -446,6 +513,32 @@ class SelfTest:
             return
         self.add(name, not missing, "all there: " + ", ".join(TOOLS) if not missing else
                  "missing " + ", ".join(missing), fix="Run `qwenbot noca equip`.")
+
+    def builds(self, transport: LiteTransport) -> None:
+        """Whether the coder can build and test in the workbench (decision 44): a small project in Python, Node, Go,
+        Rust, and Java, each made and tested there as the coder would, and Docker used without sudo."""
+        name = "Building and testing in the workbench"
+        self.progress(f"{name}: a small project in each language (a minute or two)")
+        try:
+            response = transport.request("terminal", "POST", "/command/execute",
+                                         {"command": BUILD_CHECK, "timeout": 540, "working_directory": SCRATCH},
+                                         timeout=570)
+            _, output = _command_result(response)
+        except FAILURES as exc:
+            self.add(name, False, str(exc), fix="Paste this into the chat.")
+            return
+        if "builds-checked" not in output:
+            self.add(name, False, f"the check didn't finish: {output[-200:]!r}", fix="Paste this into the chat.")
+            return
+        passed = {word[:-3] for word in output.split() if word.endswith("-ok")}
+        failing = [label for key, label in BUILDS.items() if key not in passed]
+        node = next((line.split()[1] for line in output.splitlines()
+                     if line.startswith("node-version ") and len(line.split()) > 1), "")
+        names = [f"Node {node}" if label == "Node" and node else label for label in BUILDS.values()]
+        detail = (", ".join(names[:-1]) + f", and {names[-1]} each built and tested a small project" if not failing
+                  else ", ".join(failing) + " didn't build or test")
+        self.add(name, not failing, detail, fix="Run `qwenbot noca equip`, which installs what's missing, then this "
+                                                "again.")
 
     def files(self, transport: LiteTransport, vm: str) -> None:
         folder = f"{SCRATCH}/{FOLDER}"

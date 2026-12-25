@@ -22,6 +22,17 @@ public enum Corner: String, CaseIterable, Equatable {
         }
     }
 
+    /// The panel's frame in this corner: ``wanted``, made smaller where the screen leaves less room, and kept wholly
+    /// inside the visible frame, so no part of it (the orb, at a bottom corner) can be off the screen.
+    public func frame(for wanted: CGSize, in visible: CGRect, margin: CGFloat = 16) -> CGRect {
+        let size = CGSize(width: max(1, min(wanted.width, visible.width - 2 * margin)),
+                          height: max(1, min(wanted.height, visible.height - 2 * margin)))
+        let origin = self.origin(for: size, in: visible, margin: margin)
+        let x = min(max(origin.x, visible.minX), visible.maxX - size.width)
+        let y = min(max(origin.y, visible.minY), visible.maxY - size.height)
+        return CGRect(x: x, y: y, width: size.width, height: size.height)
+    }
+
     /// The corner whose quarter of the screen holds the frame's center.
     public static func nearest(to frame: CGRect, in visible: CGRect) -> Corner {
         let right = frame.midX >= visible.midX

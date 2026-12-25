@@ -154,9 +154,9 @@ class PersonaSpeaker:
             return self.builtin.wav(text)
 
     def preview(self, text: str, *, voice: str, recording: Path | None = None, transcript: str = "",
-                timeout: float = 90) -> bytes | None:
+                timeout: float = 90, speed: float | None = None) -> bytes | None:
         """A sample in a voice, without switching to it: the clone when there's a recording and cloning is set up
-        (waiting for it to load), else the built-in voice."""
+        (waiting for it to load), else the built-in voice, at ``speed`` when given (the persona's pace)."""
         if recording is not None and self.cloner is not None and self.cloner.wait_ready(timeout):
             audio = self.cloner.wav(text, recording, transcript)
             if audio is not None:
@@ -164,12 +164,16 @@ class PersonaSpeaker:
         if not self.builtin.wait_ready(timeout):
             return None
         with self._voice_lock:  # so a sentence said meanwhile isn't said in the voice being previewed
-            kept = self.builtin.voice
+            kept, kept_speed = self.builtin.voice, getattr(self.builtin, "speed", None)
             try:
                 self.builtin.voice = voice
+                if speed is not None and kept_speed is not None:
+                    self.builtin.speed = speed
                 return self.builtin.wav(text)
             finally:
                 self.builtin.voice = kept
+                if kept_speed is not None:
+                    self.builtin.speed = kept_speed
 
     # The lifecycle's engine protocol (core/lifecycle.py's EngineResource), for both voices at once.
     @property

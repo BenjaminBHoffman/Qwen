@@ -16,6 +16,51 @@ public struct Summary: Decodable, Equatable {
     public var models: ModelsStatus
     public var voice: VoiceInfo?
     public var capabilities: [CapabilityInfo]?
+    public var chatVersion: Int?
+}
+
+/// The Chat tab's transcript (chat.py): this session's messages, newest last, held only in the core's memory.
+public struct ChatLog: Decodable, Equatable {
+    public var version: Int
+    public var limit: Int
+    public var messages: [ChatMessage]
+}
+
+/// The workbench's desktop, ready to watch (noca/desktop.py): the link the workspace window loads (it signs in by
+/// itself when ``signedIn``), on this Mac's ``port``, for the workbench VM ``vm``.
+public struct DesktopView: Decodable, Equatable {
+    public var url: String
+    public var signedIn: Bool
+    public var port: Int
+    public var vm: String
+}
+
+/// The workspace window's trail (work/trail.py): what Qwen ran and wrote in the workbench, newest last, this session.
+public struct WorkTrail: Decodable, Equatable {
+    public var version: Int
+    public var entries: [TrailEntry]
+    public var project: String?
+}
+
+/// One thing done: a "command" (``ok`` is whether it succeeded, ``detail`` the end of its output), a "file" written,
+/// a "commit" (``detail`` is its id), or a "note" (an announcement).
+public struct TrailEntry: Decodable, Equatable, Identifiable {
+    public var id: Int
+    public var time: String
+    public var kind: String
+    public var text: String
+    public var detail: String
+    public var ok: Bool?
+    public var project: String
+}
+
+/// One message: who said it ("you" or "qwen"), how ("spoken", "typed", "phone", or "update"), and when (HH:MM).
+public struct ChatMessage: Decodable, Equatable, Identifiable {
+    public var id: Int
+    public var who: String
+    public var text: String
+    public var kind: String
+    public var time: String
 }
 
 /// One of Qwen's capabilities (activity.py): the orb draws an orbiting structure for each, with strands to the ones
@@ -108,6 +153,37 @@ public struct PersonaList: Decodable, Equatable {
     public var voices: [String]
     public var cloning: Bool
     public var personas: [PersonaInfo]
+    public var dimensions: [TraitDimension]?
+    public var voiceChoices: [VoiceChoice]?
+    public var designedAccents: [String]?
+}
+
+/// One of the Customize panel's sliders (traits.py): its two ends, its group, and what it's for. Its values arrive in
+/// dictionaries keyed by its id, a single lowercase word, so the decoder's snake-case conversion leaves them alone.
+public struct TraitDimension: Decodable, Equatable, Identifiable {
+    public var id: String
+    public var group: String
+    public var title: String
+    public var low: String
+    public var high: String
+    public var help: String
+}
+
+/// Something Grow learned for a persona (grow.py), in words, with the day; each can be undone.
+public struct TraitChange: Decodable, Equatable, Identifiable {
+    public var id: String
+    public var dimension: String
+    public var text: String
+    public var source: String
+    public var when: String
+}
+
+/// A built-in voice, with the accent and voice its name stands for (af_heart: American, female).
+public struct VoiceChoice: Decodable, Equatable, Identifiable {
+    public var name: String
+    public var accent: String
+    public var gender: String
+    public var id: String { name }
 }
 
 public struct PersonaInfo: Decodable, Equatable, Identifiable {
@@ -116,6 +192,11 @@ public struct PersonaInfo: Decodable, Equatable, Identifiable {
     public var personality: String
     public var replyStyle: String
     public var voice: PersonaVoice
+    public var traits: [String: Double]?
+    public var effective: [String: Double]?
+    public var grow: Bool?
+    public var changes: [TraitChange]?
+    public var notes: [String: String]?
     public var id: String { slug }
 }
 
@@ -125,6 +206,7 @@ public struct PersonaVoice: Decodable, Equatable {
     public var transcript: String
     public var rights: String
     public var hasClip: Bool?
+    public var speed: Double?
 }
 
 public struct PluginInfo: Decodable, Equatable, Identifiable {

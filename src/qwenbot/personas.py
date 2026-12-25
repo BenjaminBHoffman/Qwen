@@ -1,8 +1,10 @@
 """Personas: who Qwen sounds and acts like, one YAML file each in ``~/qwen-home/personas`` (the Personas tab).
 
-A persona has a name, a personality (it shapes how the brain talks, never what Qwen may do), a reply style, and a
+A persona has a name, a personality (it shapes how the brain talks, never what Qwen may do), a reply style, a
 voice: one of Kokoro's built-in voices, optionally with a clip of a voice to clone (Qwen3-TTS through mlx-audio,
-ported from the old project; the built-in voice speaks until the clone is ready, or if cloning is off).
+ported from the old project; the built-in voice speaks until the clone is ready, or if cloning is off), and its
+traits: where each of the Customize panel's sliders sits (traits.py), with whether Grow may learn from the owner
+(grow.py).
 
 Guarantees:
 - A clip is accepted only with a statement of who is speaking and why you may use the voice (``rights``), at most
@@ -11,12 +13,15 @@ Guarantees:
 - Saving checks the file as loading does and writes it atomically; a new persona never overwrites another's file.
 - ``import_old`` brings personas (and their recordings) over from the old project's ``~/assistant-home``, once each,
   never overwriting one that already exists here.
+- Saving an existing persona changes only what's given: a field left out (the voice's speed, the traits) keeps its
+  value, so the app's editor and the Customize panel can each save their own part.
 """
 
 from __future__ import annotations
 
 import re
 import shutil
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -24,6 +29,8 @@ from typing import Any
 import yaml
 
 from .home import Home
+from .traits import neutral as neutral_traits
+from .traits import quantize
 from .util.fsutil import PRIVATE, write_atomic
 
 BUILTIN_VOICES = ("af_heart", "af_bella", "af_nicole", "af_sarah", "af_sky", "am_adam", "am_michael", "am_onyx",
@@ -63,6 +70,8 @@ class Persona:
     personality: str
     reply_style: str
     voice: Voice = field(default_factory=Voice)
+    traits: dict[str, float] = field(default_factory=neutral_traits)  # each slider, -1 to 1; 0 is its own way
+    grow: bool = True  # whether it learns from what the owner asks for and how they talk
 
     def clip_path(self, home: Home) -> Path | None:
         return (home.personas / self.voice.clip) if self.voice.clip else None
@@ -109,12 +118,16 @@ class Personas:
         return _build(path.stem, raw)
 
     def save(self, data: dict[str, Any], *, new: bool = False) -> Persona:
-        persona = _build(slug_of(str(data.get("slug") or data.get("name") or "")), data)
-        path = self.folder / f"{persona.slug}.yaml"
+        slug = slug_of(str(data.get("slug") or data.get("name") or ""))
+        path = self.folder / f"{slug}.yaml"
         if new and path.exists():
-            raise PersonaError(f"A persona called {persona.name} already exists; choose another name.")
-        if not new and path.exists():
-            old = self.get(persona.slug)
+            name = str(data.get("name") or slug).strip()
+            raise PersonaError(f"A persona called {name} already exists; choose another name.")
+        old = self.get(slug) if not new and path.exists() else None
+        if old is not None:  # what isn't given keeps its value
+            data = _merged(asdict(old), data)
+        persona = _build(slug, data)
+        if old is not None:
             if not persona.voice.clip:
                 persona.voice.clip, persona.voice.rights = old.voice.clip, old.voice.rights
                 persona.voice.transcript = persona.voice.transcript or old.voice.transcript
@@ -156,7 +169,27 @@ class Personas:
             old.unlink()
         name = f"{persona.slug}-voice.{kind}"
         write_atomic(self.folder / name, data, mode=PRIVATE)
-        persona.voice = Voice(persona.voice.builtin, name, transcript.strip()[:1000], rights.strip()[:500])
+        persona.voice = Voice(persona.voice.builtin, name, transcript.strip()[:1000], rights.strip()[:500],
+                              persona.voice.speed)
+        write_atomic(self.folder / f"{persona.slug}.yaml", _dump(persona))
+        return persona
+
+    def set_traits(self, slug: str, values: Mapping[str, object]) -> Persona:
+        """Move sliders to where the owner put them (each -1 to 1, to the nearest notch); the others stay."""
+        persona = self.get(slug)
+        for key, value in values.items():
+            if key not in persona.traits:
+                raise PersonaError(f"There's no {key} slider; the sliders are {', '.join(persona.traits)}.")
+            try:
+                persona.traits[key] = quantize(value)
+            except ValueError:
+                raise PersonaError(f"The {key} slider takes a number from -1 to 1.") from None
+        write_atomic(self.folder / f"{persona.slug}.yaml", _dump(persona))
+        return persona
+
+    def set_grow(self, slug: str, enabled: bool) -> Persona:
+        persona = self.get(slug)
+        persona.grow = bool(enabled)
         write_atomic(self.folder / f"{persona.slug}.yaml", _dump(persona))
         return persona
 
@@ -249,7 +282,32 @@ def _build(slug: str, raw: dict[str, Any]) -> Persona:
     if not 0.7 <= speed <= 1.4:
         raise PersonaError("A voice's speed is between 0.7 (slow) and 1.4 (quick).")
     voice = Voice(builtin, clip, str(voice_raw.get("transcript") or ""), str(voice_raw.get("rights") or ""), speed)
-    return Persona(slug_of(slug or name), name, personality, style, voice)
+    given = raw.get("traits")
+    if given is not None and not isinstance(given, dict):
+        raise PersonaError("A persona's traits are `name: number` lines, each from -1 to 1.")
+    values = neutral_traits()
+    for key, value in (given or {}).items():
+        if key in values:  # one this version doesn't have is dropped by sync
+            try:
+                values[key] = quantize(value)
+            except ValueError:
+                raise PersonaError(f"traits.{key} is a number from -1 to 1 (0 is the persona's own way).") from None
+    grow = raw.get("grow", True)
+    if not isinstance(grow, bool):
+        raise PersonaError("grow is true or false: whether the persona learns from you.")
+    return Persona(slug_of(slug or name), name, personality, style, voice, values, grow)
+
+
+def _merged(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    """``new`` over ``old``, part by part: the voice and the traits are merged too, not replaced whole."""
+    merged = {**old, **{key: value for key, value in new.items() if key not in ("voice", "traits")}}
+    for part in ("voice", "traits"):
+        given = new.get(part)
+        if isinstance(given, dict):
+            merged[part] = {**(old.get(part) or {}), **given}
+        elif given is not None:
+            merged[part] = given
+    return merged
 
 
 def _fields(kind: type, prefix: str = "") -> set[str]:
@@ -258,6 +316,8 @@ def _fields(kind: type, prefix: str = "") -> set[str]:
     for item in fields(kind):
         if item.name == "voice":
             found |= {f"{prefix}voice.{part.name}" for part in fields(Voice)}
+        elif item.name == "traits":
+            found |= {f"{prefix}traits.{name}" for name in neutral_traits()}
         else:
             found.add(f"{prefix}{item.name}")
     return found
@@ -277,5 +337,7 @@ def _dump(persona: Persona) -> str:
     data = asdict(persona)
     data.pop("slug")
     header = ("# A Qwen persona. The personality shapes how Qwen talks, never what it may do. A voice clip needs a\n"
-              "# statement of who is speaking and why you may use their voice (voice.rights).\n")
+              "# statement of who is speaking and why you may use their voice (voice.rights). traits: where each of\n"
+              "# the Customize panel's sliders sits, -1 to 1 in quarters (0 is the persona's own way); grow: whether\n"
+              "# it learns from what you ask for and how you talk.\n")
     return header + yaml.safe_dump(data, sort_keys=False, allow_unicode=True)

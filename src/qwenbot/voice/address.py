@@ -7,7 +7,12 @@ never shown, logged, or sent to a model.
 
 Speech recognition spells the name many ways ("Gwen", "Quinn", "Queen", "Q when"), so ``sounds_like`` lists them,
 and the active persona's own name counts too ("Jarvis, ..."). "When" isn't one of them: sentences start with it all
-the time. A sentence is addressed when its first word, after at most two openers ("hey", "okay so"), is the name.
+the time. A sentence is addressed when its first word, after at most three openers ("hey", "okay so um", "excuse me"),
+is the name. The built-in spellings always count, with any the owner (or a repeat) added in qwen.yaml on top.
+
+The name said as an aside (``mentioned``) counts too, less surely: between commas mid-sentence ("So I was thinking,
+Qwen, could you...") or after a comma at the very end ("What's the weather, Qwen?"). Such a turn goes to the brain
+marked as possibly not for it, so it can stay silent if, say, a person in the room called Quinn was meant.
 """
 
 from __future__ import annotations
@@ -16,7 +21,7 @@ import re
 from collections.abc import Iterable
 
 SOUNDS_LIKE = ("qwen", "kwen", "gwen", "quinn", "queen", "quen", "kuen", "kwin", "qwin", "quin", "wen", "kwenn",
-               "qwenn", "gwyn", "gwynn", "quenn")
+               "qwenn", "gwyn", "gwynn", "quenn", "gwenn", "kwan", "quan", "qwan", "cue when", "q wen")
 GREETS = ("hey", "hi", "hello", "ok", "okay", "yo")  # openers that come before a name, when a name is meant
 # Never learned as the name (a word recognition heard after "hey"): ordinary words, said to anyone.
 COMMON = frozenset({"you", "there", "what", "when", "then", "now", "how", "wait", "well", "one", "man", "guys",
@@ -24,7 +29,7 @@ COMMON = frozenset({"you", "there", "what", "when", "then", "now", "how", "wait"
                     "listen", "come", "go", "stop", "babe", "honey", "mom", "dad", "everyone", "all", "yeah", "yes",
                     "no", "thanks", "thank", "sorry", "hold", "check", "let", "lets", "let's", "we", "my", "me"})
 OPENERS = ("hey", "hi", "hello", "ok", "okay", "so", "oh", "yo", "um", "uh", "and", "alright", "right", "well",
-           "please")
+           "please", "excuse me", "there", "hmm", "hm", "er", "erm", "ah", "actually", "now", "listen", "look", "oi")
 STOPS = ("stop", "wait", "cancel", "be quiet", "quiet", "shush", "shut up", "hold on", "enough", "pause",
          "stop talking", "that's enough", "one sec", "one second")
 # Ends close the conversation, not just the sentence: Qwen stops and waits for its name again (the brain's
@@ -38,12 +43,15 @@ _WORDS = re.compile(r"[a-z0-9']+")
 
 class Addressing:
     def __init__(self, names: Iterable[str] = SOUNDS_LIKE) -> None:
-        cleaned = sorted({" ".join(_WORDS.findall(name.lower())) for name in names} - {""}, key=len, reverse=True)
+        cleaned = sorted({" ".join(_WORDS.findall(name.lower())) for name in (*SOUNDS_LIKE, *names)} - {""},
+                         key=len, reverse=True)
         self.names = tuple(cleaned)
         spelled = "|".join(r"\W+".join(map(re.escape, name.split())) for name in cleaned) or "qwen"
-        openers = "|".join(map(re.escape, OPENERS))
-        self._start = re.compile(rf"^\W*(?:(?:{openers})\b\W*){{0,2}}(?P<name>{spelled}|q[\s-]+wh?en)\b[\s,.!?:;-]*",
-                                 re.IGNORECASE)
+        openers = "|".join(r"\s+".join(map(re.escape, opener.split())) for opener in OPENERS)
+        name = rf"(?P<name>{spelled}|q[\s-]+wh?en)"
+        self._start = re.compile(rf"^\W*(?:(?:{openers})\b\W*){{0,3}}{name}\b[\s,.!?:;-]*", re.IGNORECASE)
+        # An aside: between commas mid-sentence, or after a comma at the very end of what was said.
+        self._aside = re.compile(rf",\s*(?:hey\s+)?{name}\s*(?:,|(?P<end>[.!?]*\s*$))", re.IGNORECASE)
 
     def named(self, text: str) -> str | None:
         """What was said to Qwen: the text after its name, from the first sentence that starts with it ("" when the
@@ -55,20 +63,32 @@ class Addressing:
                 return " ".join([sentence[match.end():], *sentences[index + 1:]]).strip()
         return None
 
+    def mentioned(self, text: str) -> bool:
+        """Whether the name was said as an aside: "..., Qwen, ..." or "..., Qwen?" at the end (see the module)."""
+        return self._aside.search(" ".join(text.split())) is not None
+
     def canonical(self, text: str, name: str = "Qwen", *, spellings: Iterable[str] = SOUNDS_LIKE) -> str:
         """``text`` with the name spelled properly where it addresses Qwen ("Gwen, what's up?" becomes "Qwen, what's
         up?"), so the brain isn't thrown by recognition's spelling. Only recognition's spellings of Qwen are changed:
         a persona's own name ("Jarvis, ...") stays."""
         sounds = {" ".join(_WORDS.findall(spelling.lower())) for spelling in (*spellings, *SOUNDS_LIKE)}
+
+        def spelled(heard: str) -> bool:
+            words = " ".join(_WORDS.findall(heard.lower()))
+            return words in sounds or words.startswith("q ")
+
         sentences = _SENTENCE.split(" ".join(text.split()))
         for index, sentence in enumerate(sentences):
             match = self._start.match(sentence)
             if match:
-                heard = " ".join(_WORDS.findall(match.group("name").lower()))
-                if heard in sounds or heard.startswith("q "):
+                if spelled(match.group("name")):
                     sentences[index] = sentence[:match.start("name")] + name + sentence[match.end("name"):]
                 break
-        return " ".join(sentences)
+        joined = " ".join(sentences)
+        aside = self._aside.search(joined)
+        if aside and spelled(aside.group("name")):
+            joined = joined[:aside.start("name")] + name + joined[aside.end("name"):]
+        return joined
 
     @staticmethod
     def candidate(text: str) -> tuple[str, list[str]] | None:
@@ -108,12 +128,16 @@ class Addressing:
 
     @staticmethod
     def echo(text: str, spoken: Iterable[str]) -> bool:
-        """Whether ``text`` is mostly words Qwen just said: its own voice, heard back through the speakers."""
+        """Whether ``text`` is mostly words Qwen just said: its own voice, heard back through the speakers. That's a
+        sentence much like one it said, or five words or more nearly all from what it said, which is a part of a long
+        sentence heard back. A short reply that echoes its words ("yes, make it blue") is the owner's."""
         heard = set(_WORDS.findall(text.lower()))
         if len(heard) < 2:
             return False
+        everything: set[str] = set()
         for sentence in spoken:
             said = set(_WORDS.findall(sentence.lower()))
+            everything |= said
             if said and len(heard & said) / len(heard | said) >= 0.6:
                 return True
-        return False
+        return len(heard) >= 5 and len(heard & everything) / len(heard) >= 0.8

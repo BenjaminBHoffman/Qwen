@@ -31,21 +31,26 @@ struct ExpandedPanel: View {
             HUDTabs(model: model)
                 .padding(.horizontal, 12)
                 .padding(.top, atBottom ? 14 : 2)
-            ScrollView {
-                Group {
-                    switch model.tab {
-                    case .home: HomeView(model: model)
-                    case .rules: RulesView(model: model)
-                    case .plugins: PluginsView(model: model)
-                    case .devices: DevicesView(model: model)
-                    case .personas: PersonasView(model: model)
+            ScrollViewReader { scroller in
+                ScrollView {
+                    Group {
+                        switch model.tab {
+                        case .home: HomeView(model: model)
+                        case .chat: ChatView(model: model)
+                        case .rules: RulesView(model: model)
+                        case .plugins: PluginsView(model: model)
+                        case .devices: DevicesView(model: model)
+                        case .personas: PersonasView(model: model)
+                        }
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .onChange(of: model.tab) { _, tab in model.refresh(tab) }
+                .onChange(of: model.chat?.version) { _, _ in follow(scroller) }  // the newest message in view
+                .onChange(of: model.heard) { _, _ in follow(scroller) }
             }
-            .onChange(of: model.tab) { _, tab in model.refresh(tab) }
             if !model.problem.isEmpty {
                 ProblemLine(text: model.problem)
             }
@@ -57,9 +62,17 @@ struct ExpandedPanel: View {
         .tint(Theme.amber)
         .foregroundStyle(Theme.ink)
         .environment(\.colorScheme, .dark)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)  // exactly the window the controller sized (QwenApp.swift)
         .background(Theme.panel.opacity(0.94), in: RoundedRectangle(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.line, lineWidth: 1))
         .overlay(Brackets(length: 18).stroke(Theme.amber.opacity(0.85), lineWidth: 1.5).padding(3))
+    }
+
+    private func follow(_ scroller: ScrollViewProxy) {
+        guard model.tab == .chat else { return }
+        withAnimation(.easeOut(duration: 0.15)) {
+            scroller.scrollTo(ChatView.end, anchor: .bottom)
+        }
     }
 }
 
@@ -290,6 +303,9 @@ struct ProjectRow: View {
                         Button("Resume") { model.project(project.id, "resume") }
                     } else if ["queued", "designing", "planning", "building"].contains(project.status) {
                         Button("Pause") { model.project(project.id, "pause") }
+                    }
+                    if ["designing", "planning", "building"].contains(project.status) {
+                        Button("Watch Qwen work") { model.openWorkspace() }
                     }
                     if !["done", "cancelled"].contains(project.status) {
                         Button("Cancel project", role: .destructive) { model.project(project.id, "cancel") }

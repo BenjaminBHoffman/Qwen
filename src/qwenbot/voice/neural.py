@@ -149,7 +149,17 @@ class NeuralTranscriber:
     def listen(self) -> Any:
         if self.engine != "neural-engine" and self._fallback is not None:
             return self._fallback.listen()
-        return TurnAudio(self.transcribe)
+        return TurnAudio(self.transcribe, peek=self.glance)
+
+    def glance(self, wav: bytes) -> str:
+        """The turn so far, recognized on the Neural Engine, for the words shown while the owner still speaks. A failure
+        here is quiet and changes nothing: it's the turn's own recognition, at its end, that falls back to the GPU."""
+        if self.engine != "neural-engine":
+            return ""
+        try:
+            return self._server_text(wav)
+        except (net.NetError, ValueError, RuntimeError):
+            return ""
 
     def transcribe(self, audio: bytes, content_type: str) -> str:
         wav = audio if content_type in ("audio/wav", "audio/x-wav") and audio[:4] == b"RIFF" else to_wav16k(audio)

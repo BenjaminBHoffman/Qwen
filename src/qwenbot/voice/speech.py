@@ -232,26 +232,62 @@ class _FileTranscriber(_Background):
 
 
 class TurnAudio:
-    """One turn's audio (16 kHz mono 16-bit), kept and recognized as a whole when the turn ends."""
+    """One turn's audio (16 kHz mono 16-bit), kept and recognized as a whole when the turn ends.
 
-    def __init__(self, transcribe: Callable[[bytes, str], str], *, most_seconds: float = 40) -> None:
+    With ``peek`` (a recognizer that doesn't fall back or fail loudly), it also glances at the turn so far, in the
+    background, once it's 1.5 s long and again each time it has doubled (3, 6, 12 s...): ``partial`` then has words
+    while the owner is still speaking, so Qwen shows it heard its name, and the Chat tab has the words as they come
+    (decision 40). A glance never holds up the turn, and one still running when the turn ends is ignored."""
+
+    first_peek_seconds = 1.5
+
+    def __init__(self, transcribe: Callable[[bytes, str], str], *, most_seconds: float = 300,
+                 peek: Callable[[bytes], str] | None = None) -> None:
         self._transcribe = transcribe
         self._pcm = bytearray()
         self._most = int(most_seconds * 32_000)
+        self._peek = peek
+        self._next_peek = int(self.first_peek_seconds * 32_000)
+        self._peeking = self._done = False
+        self._latest = ""
+        self._lock = threading.Lock()
 
     def add(self, pcm: bytes) -> None:
         if len(self._pcm) < self._most:
             self._pcm += pcm
+        if self._peek is not None and len(self._pcm) >= self._next_peek:
+            with self._lock:
+                if self._peeking or self._done:
+                    return
+                self._peeking = True
+                self._next_peek = len(self._pcm) * 2
+            threading.Thread(target=self._glance, args=(bytes(self._pcm),), name="turn-peek", daemon=True).start()
+
+    def _glance(self, pcm: bytes) -> None:
+        try:
+            text = " ".join(str(self._peek(pcm_wav(pcm)) if self._peek is not None else "").split())
+        except Exception as exc:  # a glance is only a glance: the whole turn is still recognized at its end
+            log.debug("A glance at the turn so far failed: %s", exc)
+            text = ""
+        with self._lock:
+            self._peeking = False
+            if text and not self._done:
+                self._latest = text
 
     def partial(self) -> str:
-        return ""
+        with self._lock:
+            return self._latest
 
     def finish(self) -> str:
+        with self._lock:
+            self._done = True
         if not self._pcm:
             return ""
         return " ".join(self._transcribe(pcm_wav(bytes(self._pcm)), "audio/wav").split())
 
     def cancel(self) -> None:
+        with self._lock:
+            self._done = True
         self._pcm.clear()
 
 

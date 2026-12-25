@@ -4,7 +4,8 @@ Every turn that was for Qwen (never the room's other speech: voice/address.py dr
 file, in ``data/conversations/``. Once a day, when Qwen dozes with no project running, the brain reads the turns since
 the last review and notes what lasts: facts about the owner, and preferences they showed. Those join
 ``config/memory.md`` marked "(noticed)", where the Rules tab shows them to keep or forget, and they reach the brain on
-every turn. Days older than 30 are deleted.
+every turn. It may also move a setting of how Qwen talks a notch, which Grow does under its own caps (grow.py). Days
+older than 30 are deleted.
 
 A plain file is enough here: one owner, and a memory small enough to give the brain whole on every turn, so nothing
 is missed by a search (decision 31 compares this with Hindsight).
@@ -82,9 +83,10 @@ class Review:
     """Once a day: what the last day's turns showed that's worth keeping, added to the facts."""
 
     def __init__(self, journal: Journal, facts: Facts, client: Any, state: Path, *,
-                 clock: Callable[[], float] = time.time, style: Any = None) -> None:
+                 clock: Callable[[], float] = time.time,
+                 nudge: Callable[[dict[str, int]], Any] | None = None) -> None:
         self.journal, self.facts, self.client, self.state, self._clock = journal, facts, client, Path(state), clock
-        self.style = style  # style.Style: a step a day on a dial, when the turns clearly showed it
+        self.nudge = nudge  # the core's: the steps, for the active persona's Grow (a notch each, under its caps)
 
     def due(self) -> bool:
         last = float(read_json(self.state, {}).get("reviewed") or 0)
@@ -118,16 +120,16 @@ class Review:
                 added.append(item)
         if added:
             log.info("The daily memory review noticed %d new thing(s).", len(added))
-        for dial, step in _steps(getattr(reply, "content", "") or "").items():
-            if self.style is not None:
-                self.style.adjust(dial, step)
-                log.info("The daily memory review moved the %s dial %s.", dial, "up" if step > 0 else "down")
+        steps = _steps(getattr(reply, "content", "") or "")
+        if steps and self.nudge is not None:
+            self.nudge(steps)
         return added
 
 
 def _steps(text: str) -> dict[str, int]:
-    """The "style" steps from the brain's JSON answer: each dial at most one step, up or down."""
-    from .style import DIALS
+    """The "style" steps from the brain's JSON answer: each dial the review may move, at most one step either way."""
+    from .traits import DIMENSIONS
+    dials = {dimension.id for dimension in DIMENSIONS if dimension.reviewed}
     match = re.search(r"\{.*\}", text, re.S)
     try:
         found = json.loads(match.group(0)).get("style") if match else None
@@ -137,7 +139,7 @@ def _steps(text: str) -> dict[str, int]:
         return {}
     steps: dict[str, int] = {}
     for dial, value in found.items():
-        if dial in DIALS and isinstance(value, (int, float)) and value:
+        if dial in dials and isinstance(value, (int, float)) and not isinstance(value, bool) and value:
             steps[dial] = 1 if value > 0 else -1
     return steps
 

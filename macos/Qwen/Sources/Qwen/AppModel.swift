@@ -12,6 +12,7 @@ enum MovePhase {
 
 enum Tab: String, CaseIterable {
     case home = "Home"
+    case chat = "Chat"
     case rules = "Rules"
     case plugins = "Plugins"
     case devices = "Devices"
@@ -20,6 +21,7 @@ enum Tab: String, CaseIterable {
     var symbol: String {
         switch self {
         case .home: return "circle.circle"
+        case .chat: return "bubble.left.and.bubble.right"
         case .rules: return "checklist"
         case .plugins: return "puzzlepiece.extension"
         case .devices: return "laptopcomputer.and.iphone"
@@ -45,9 +47,11 @@ final class AppModel: ObservableObject {
     @Published var pairing: PairingCode?
     @Published var voiceID: VoiceIDStatus?
     @Published var rules: RulesInfo?
+    @Published var chat: ChatLog?  // this session's transcript, as the core holds it (never saved; decision 41)
     @Published var busy = false
 
     var onLayoutChange: (() -> Void)?
+    var onWorkspace: ((DesktopView) -> Void)?  // the workspace window shows the workbench (WorkspaceWindow.swift)
     var onMove: ((MovePhase) -> Void)?  // the orb held and dragged (OrbButton); the panel controller moves it
     let paths = Paths.current()
     lazy var client = CoreClient(home: paths.home)
@@ -170,6 +174,9 @@ final class AppModel: ObservableObject {
             let fresh: Summary = try await client.get("/api/summary")
             summary = fresh
             if let wanted = Corner(rawValue: fresh.corner), wanted != corner { corner = wanted }
+            if let version = fresh.chatVersion, version != chat?.version, expanded, tab == .chat {
+                await loadChat()
+            }
             for notice in fresh.notices where !announcedNotices.contains(notice.id) {
                 announcedNotices.insert(notice.id)
                 notifications.post(notice, approval: fresh.approvals.first { $0.id == notice.target })
@@ -198,12 +205,13 @@ final class AppModel: ObservableObject {
             heard = text
         case .say(_, let text, _):
             caption = caption.isEmpty || streamState != "speaking" ? text : caption + " " + text
+            chatSoon()
         case .reply(let say, _):
             caption = say
         case .shown(let announced):
             caption = announced.show
         case .done:
-            break
+            chatSoon()
         case .error(let message):
             problem = message
         default:
@@ -264,9 +272,27 @@ final class AppModel: ObservableObject {
                 self.voiceID = try await self.client.get("/api/voiceid")
             case .personas: self.personas = try await self.client.get("/api/personas")
             case .rules: self.rules = try await self.client.get("/api/rules")
+            case .chat: self.chat = try await self.client.get("/api/chat")
             case .home: break
             }
         }
+    }
+
+    /// The transcript again, without the busy spinner: it changes with every sentence Qwen says.
+    func loadChat() async {
+        if let fresh: ChatLog = try? await client.get("/api/chat") {
+            chat = fresh
+        }
+    }
+
+    /// While the Chat tab is open, a sentence said or a turn done shows there at once, not at the next tick.
+    private func chatSoon() {
+        guard expanded, tab == .chat else { return }
+        Task { await self.loadChat() }
+    }
+
+    func clearChat() {
+        act { self.chat = try await self.client.post("/api/chat/clear", as: ChatLog.self) }
     }
 
     func addRule(_ text: String, appliesTo: String) {
@@ -350,6 +376,45 @@ final class AppModel: ObservableObject {
         }
     }
 
+    // The Customize panel (decision 39): the core keeps the sliders, learns, and says what changed.
+    func setTraits(_ slug: String, _ values: [String: Double]) {
+        personaAction(slug, "traits", ["values": values])
+    }
+
+    func setGrow(_ slug: String, _ enabled: Bool) {
+        personaAction(slug, "grow", ["enabled": enabled])
+    }
+
+    func undoChange(_ slug: String, _ id: String) {
+        personaAction(slug, "changes/\(id)/undo")
+    }
+
+    func keepChanges(_ slug: String) {
+        personaAction(slug, "changes/keep")
+    }
+
+    func resetChanges(_ slug: String) {
+        personaAction(slug, "changes/reset")
+    }
+
+    /// Only the built-in voice: the core keeps everything else about the persona as it was.
+    func setVoice(_ slug: String, builtin: String) {
+        act {
+            _ = try await self.client.post("/api/personas", ["slug": slug, "voice": ["builtin": builtin]],
+                                           as: Ignored.self)
+            self.personas = try await self.client.get("/api/personas")
+        }
+    }
+
+    /// A voice with an accent the built-in voices don't have, designed from the persona's settings by the core.
+    func designAccent(_ slug: String, accent: String, gender: String) {
+        act {
+            _ = try await self.client.post("/api/personas/\(slug)/design", ["accent": accent, "gender": gender],
+                                           as: Ignored.self)
+            self.personas = try await self.client.get("/api/personas")
+        }
+    }
+
     func enrollVoice(file: URL) {
         act {
             let data = try Data(contentsOf: file)
@@ -400,6 +465,25 @@ final class AppModel: ObservableObject {
             _ = try await self.client.post("/api/targets/\(id)/\(action)", as: Ignored.self)
             self.devices = try await self.client.get("/api/devices")
         }
+    }
+
+    /// Qwen's workspace window (decision 43): the core boots the workbench if it must, opens the tunnel to its
+    /// desktop, and answers with the link; the window shows it beside the trail of what Qwen does there.
+    func openWorkspace(viewOnly: Bool = true) {
+        act {
+            let view = try await self.desktopView(viewOnly: viewOnly)
+            self.onWorkspace?(view)
+        }
+    }
+
+    /// The link to the workbench's desktop: watching only, or with the mouse and keyboard.
+    func desktopView(viewOnly: Bool) async throws -> DesktopView {
+        try await client.post("/api/targets/workbench/desktop", ["view_only": viewOnly], as: DesktopView.self)
+    }
+
+    /// What Qwen has run and written in the workbench this session, for the workspace window.
+    func loadTrail() async -> WorkTrail? {
+        try? await client.get("/api/workspace")
     }
 
     func setMacApproval(_ mode: String) {

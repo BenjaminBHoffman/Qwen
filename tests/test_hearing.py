@@ -51,9 +51,9 @@ class LexiconTests(TempHome):
 class SensitivityTests(unittest.TestCase):
     def test_the_setting_reaches_the_detector(self):
         server = Server()
-        self.assertEqual(AudioSession(server, Socket()).detector.factor, 2.2)  # normal: softer voices than before
+        self.assertEqual(AudioSession(server, Socket()).detector.factor, 2.0)  # normal: softer voices than before
         server.settings.voice.sensitivity = "high"
-        self.assertEqual(AudioSession(server, Socket()).detector.factor, 1.7)
+        self.assertEqual(AudioSession(server, Socket()).detector.factor, 1.6)
 
 
 class LearningTheNameTests(unittest.TestCase):

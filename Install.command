@@ -227,10 +227,11 @@ if ! is_done noca-setup; then
   done_step noca-setup
 fi
 
-# 10a. The workbench's coding tools: once per workbench (the core checks again before each project).
-if is_done noca-setup && ! is_done toolchain-1; then
-  step "Giving the workbench its coding tools: Python, Node, Go, Rust, Java, Docker, gh (once; a few minutes)"
-  "$QWEN" noca equip && done_step toolchain-1 \
+# 10a. The workbench's coding tools: once per version of the list (the core checks again before each project). Node,
+# Go, and Rust come from their makers, checked against their published checksums (Ubuntu's are too old).
+if is_done noca-setup && ! is_done toolchain-2; then
+  step "Giving the workbench its coding tools: Python, Node LTS, Go, Rust, Java, Docker, gh (once; a few minutes)"
+  "$QWEN" noca equip && done_step toolchain-2 \
     || note "The coding tools didn't install; Qwen tries again before its next project."
 fi
 

@@ -34,10 +34,13 @@ memory (it works with less, slowly); about 90 GB free.
 ## Use
 
 - **Start**: double-click Qwen on your Desktop (the installer puts it there).
-- **Talk**: start with its name: "Hey Qwen", "Qwen, you there?", "Qwen, what's on today?". For a few seconds after it
-  answers, carry on without the name. It ignores everything else in the room: other people, the TV, noises. "Stop"
-  or "wait" interrupts it; "never mind" or "that's all" ends the conversation; "take five" (or "give me ten
-  minutes") quiets it until the time's up or you call it. It speaks unprompted only about the work you gave it.
+- **Talk**: start with its name: "Hey Qwen", "Qwen, you there?", "Qwen, what's on today?", or end with it ("What's
+  the weather, Qwen?"). For a few seconds after it answers, carry on without the name. Take your time: a command can
+  run two minutes, pauses mid-thought don't end it (`voice.patience` in qwen.yaml: quick, normal, or patient), and if
+  you go on after Qwen has started thinking, it stops and hears you out, then answers all of it. It ignores
+  everything else in the room: other people, the TV, noises. "Stop" or "wait" interrupts it; "never mind" or "that's
+  all" ends the conversation; "take five" (or "give me ten minutes") quiets it until the time's up or you call it. It
+  speaks unprompted only about the work you gave it.
 - **Build something**: describe it ("make me a command-line tool that tracks my running times"). Qwen asks a
   question or two, then starts a project. You'll hear when milestones finish, when it needs a decision, and when
   it's done; then it offers to copy the project to `~/Qwen Projects`.
@@ -50,18 +53,25 @@ memory (it works with less, slowly); about 90 GB free.
   Qwen searches the web, reads pages (Obscura renders ones drawn by JavaScript), and answers from what it found.
 - **The panel**: drag it to any corner; the chevron opens the tabs.
   - **Home**: type to Qwen, approve or decline what's waiting, answer questions, follow projects and models.
-  - **Personas**: each has its own character, voice, and speaking speed; switching changes all three. Say "shorter
-  answers", "be funnier", or "talk slower" and Qwen keeps adjusting (the Rules tab shows what it has learned, and
-  resets it). Names it says wrong go in `voice.pronounce` in qwen.yaml, as "Word=Respelling" or, exactly, as
-  "Word=/phonemes/" (added to the voice's own dictionary when Qwen starts). If it misses "Hey Qwen", say it again
-  straight away: it learns how recognition heard the name. `voice.sensitivity` (low, normal, high) sets how soft a
-  voice it hears.
+  - **Chat**: everything you and Qwen said, as it's said, for this session only: the last 200 messages, held in
+  memory and gone when Qwen quits. Clear empties it.
+  - **Personas**: each has its own character, voice, and speaking speed; switching changes all three. Under the list,
+  Customize sets how each one talks, on sliders between two ways of talking (Polite to Bold, Formal to Informal,
+  Brief to Thorough, Slower to Faster, and more), plus its accent and a female or male voice. With Grow on, Qwen
+  keeps what you ask for ("shorter answers", "be funnier", "talk slower") and slowly picks up how you talk (swear
+  casually and it loosens up; cut it off and it gets briefer), a notch at a time, listing each change and why, with
+  Undo. With Grow off, what you ask for lasts for the conversation, unless you say "from now on". Names it says
+  wrong go in `voice.pronounce` in qwen.yaml, as "Word=Respelling" or, exactly, as "Word=/phonemes/" (added to the
+  voice's own dictionary when Qwen starts). If it misses "Hey Qwen", say it again straight away: it learns how
+  recognition heard the name. `voice.sensitivity` (low, normal, high) sets how soft a voice it hears.
 - **Rules**: how Qwen behaves from now on. Say "from now on, never use emoji" (or "always", "I prefer") and Qwen
     keeps the rule and follows it every time; rules for projects reach the orchestrator and coder too. Add or delete
     rules here, and see what Qwen remembers.
   - **Plugins**: Qwen's cores and services, and MCP servers you add (read-only tools work at once; any other tool
     only once you trust it).
-  - **Devices**: phones and PCs that talk to Qwen over Tailscale (pair them here), the machines it works on (the
+  - **Devices**: View workspace opens Qwen's workspace window: the workbench's desktop, in the app, beside a live
+    trail of each command Qwen runs, each file it writes, and each checkpoint (Watch Qwen work, on a project, opens it
+    too). Also phones and PCs that talk to Qwen over Tailscale (pair them here), the machines it works on (the
     workbench VM, and this Mac with its approval setting), and voice ID: record 12 seconds, and a spoken "yes"
     approves something only in your voice (an extra check; the app's buttons still work).
   - **Personas**: who Qwen sounds like. Edit the personality and voice, or give a persona a voice to clone from a

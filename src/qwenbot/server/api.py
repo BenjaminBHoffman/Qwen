@@ -7,12 +7,16 @@ uses, so the app holds no logic of its own and the core can be tested without it
 from __future__ import annotations
 
 import base64
+import inspect
 import logging
 from dataclasses import asdict
 from importlib import resources
 from typing import Any
 
 from .. import settings as settings_module
+from .. import traits
+from ..noca.desktop import DesktopError
+from ..noca.targets import TargetError
 from ..devices import RemoteError, device_cookie, tailscale_hostname
 from ..personas import BUILTIN_VOICES
 from ..rules import RuleError
@@ -81,6 +85,13 @@ class Api:
             ("POST", "/api/personas/<slug>/clip", self.persona_clip),
             ("GET", "/api/personas/<slug>/preview", self.preview),
             ("POST", "/api/personas/<slug>/design", self.design_voice),
+            ("GET", "/api/chat", self.chat),
+            ("POST", "/api/chat/clear", self.clear_chat),
+            ("POST", "/api/personas/<slug>/traits", self.persona_traits),
+            ("POST", "/api/personas/<slug>/grow", self.persona_grow),
+            ("POST", "/api/personas/<slug>/changes/keep", self.keep_changes),
+            ("POST", "/api/personas/<slug>/changes/reset", self.reset_changes),
+            ("POST", "/api/personas/<slug>/changes/<cid>/undo", self.undo_change),
             ("GET", "/api/voiceid", self.voiceid), ("POST", "/api/voiceid/enroll", self.voiceid_enroll),
             ("POST", "/api/voiceid/delete", self.voiceid_delete),
             ("GET", "/api/plugins", self.plugins), ("POST", "/api/plugins", self.add_plugin),
@@ -89,6 +100,7 @@ class Api:
             ("POST", "/api/devices/<name>/remove", self.remove_device),
             ("POST", "/api/devices/remote", self.set_remote),
             ("POST", "/api/targets/<tid>/<action>", self.target_action),
+            ("GET", "/api/workspace", self.workspace),
             ("GET", "/api/settings", self.get_settings), ("POST", "/api/settings", self.set_settings),
             ("GET", "/api/rules", self.rules), ("POST", "/api/rules", self.add_rule),
             ("POST", "/api/rules/<rid>/delete", self.remove_rule), ("POST", "/api/memory/forget", self.forget),
@@ -116,6 +128,7 @@ class Api:
             "voice": {"listening": core.transcriber is not None, "speaking": core.speaker is not None,
                       "problem": str(getattr(getattr(core.speaker, "builtin", None), "voice_problem", "") or "")},
             "capabilities": core.activity.listing(core.plugins.capabilities()),
+            "chat_version": core.chat.version,
         }
 
     def wake(self, request: Request) -> dict[str, Any]:
@@ -223,14 +236,58 @@ class Api:
     def personas(self, request: Request) -> dict[str, Any]:
         return {"active": self.core.settings.persona, "voices": list(BUILTIN_VOICES),
                 "cloning": bool(self.core.settings.voice.cloning_model),
-                "personas": [p.public(self.core.home) for p in self.core.personas.list()]}
+                "personas": [self.core.persona_view(p) for p in self.core.personas.list()],
+                "dimensions": [{"id": d.id, "group": d.group, "title": d.title, "low": d.low.label,
+                                "high": d.high.label, "help": d.help} for d in traits.DIMENSIONS],
+                "voice_choices": traits.voice_choices(BUILTIN_VOICES),
+                "designed_accents": list(traits.DESIGNED_ACCENTS)}
 
     def save_persona(self, request: Request) -> dict[str, Any]:
         body = request.json()
         persona = self.core.personas.save(body, new=bool(body.get("new")))
         if persona.slug == self.core.settings.persona:
             self.core.use_persona(persona.slug)
-        return persona.public(self.core.home)
+        return self.core.persona_view(persona)
+
+    # The Chat tab (decision 41): this session's transcript, from memory ------------------------------------------
+    def chat(self, request: Request) -> dict[str, Any]:
+        return self.core.chat.listing()
+
+    def clear_chat(self, request: Request) -> dict[str, Any]:
+        self.core.chat.clear()
+        return self.core.chat.listing()
+
+    # The Customize panel (decision 39) ----------------------------------------------------------------------------
+    def persona_traits(self, request: Request) -> dict[str, Any]:
+        values = request.json().get("values")
+        if not isinstance(values, dict):
+            raise HttpError(400, "Send the sliders as values: {name: number from -1 to 1}.")
+        return self.core.persona_view(self.core.set_traits(request.params["slug"], values))
+
+    def persona_grow(self, request: Request) -> dict[str, Any]:
+        enabled = request.json().get("enabled")
+        if not isinstance(enabled, bool):
+            raise HttpError(400, "Send enabled: true or false.")
+        persona = self.core.personas.set_grow(request.params["slug"], enabled)
+        return self.core.persona_view(persona)
+
+    def keep_changes(self, request: Request) -> dict[str, Any]:
+        return self.core.persona_view(self.core.keep_changes(request.params["slug"]))
+
+    def reset_changes(self, request: Request) -> dict[str, Any]:
+        persona = self.core.personas.get(request.params["slug"])
+        self.core.grow.reset(persona.slug)
+        self.core._if_active(persona.slug)
+        return self.core.persona_view(persona)
+
+    def undo_change(self, request: Request) -> dict[str, Any]:
+        persona = self.core.personas.get(request.params["slug"])
+        try:
+            self.core.grow.undo(persona.slug, request.params["cid"])
+        except LookupError as exc:
+            raise HttpError(404, str(exc)) from None
+        self.core._if_active(persona.slug)
+        return self.core.persona_view(persona)
 
     def use_persona(self, request: Request) -> dict[str, Any]:
         self.core.use_persona(request.params["slug"])
@@ -238,10 +295,12 @@ class Api:
 
     def duplicate_persona(self, request: Request) -> dict[str, Any]:
         name = str(request.json().get("name") or "").strip()
-        return self.core.personas.duplicate(request.params["slug"], name).public(self.core.home)
+        return self.core.persona_view(self.core.personas.duplicate(request.params["slug"], name))
 
     def delete_persona(self, request: Request) -> dict[str, Any]:
-        self.core.personas.delete(request.params["slug"], active=self.core.settings.persona)
+        slug = self.core.personas.get(request.params["slug"]).slug
+        self.core.personas.delete(slug, active=self.core.settings.persona)
+        self.core.grow.forget(slug)
         return {"ok": True}
 
     def persona_clip(self, request: Request) -> dict[str, Any]:
@@ -250,7 +309,7 @@ class Api:
                                               rights=request.query.get("rights", ""))
         if persona.slug == self.core.settings.persona:
             self.core.use_persona(persona.slug)
-        return persona.public(self.core.home)
+        return self.core.persona_view(persona)
 
     def preview(self, request: Request) -> Response:
         speaker = self.core.speaker
@@ -259,16 +318,24 @@ class Api:
         persona = self.core.personas.get(request.params["slug"])
         clip = persona.clip_path(self.core.home)
         text = request.query.get("text") or f"Hello, I'm {persona.name}."
-        audio = speaker.preview(self.core.pronounce(text[:300]), voice=request.query.get("voice") or
-                                persona.voice.builtin,
-                                recording=clip if clip and clip.exists() else None,
-                                transcript=persona.voice.transcript)
+        values = self.core.talk_values(persona)  # its own pace and loudness, as it would speak
+        options: dict[str, Any] = {"voice": request.query.get("voice") or persona.voice.builtin,
+                                   "recording": clip if clip and clip.exists() else None,
+                                   "transcript": persona.voice.transcript}
+        if "speed" in inspect.signature(speaker.preview).parameters:
+            options["speed"] = self.core.speed_of(persona, values)
+        audio = speaker.preview(self.core.pronounce(text[:300]), **options)
         if audio is None:
             raise HttpError(503, "The voice is still loading; try again in a moment.")
-        return Response(200, audio, "audio/wav")
+        return Response(200, traits.louder(audio, traits.gain(values)), "audio/wav")
 
     def design_voice(self, request: Request) -> dict[str, Any]:
-        description = str(request.json().get("description") or "")
+        body = request.json()
+        description = str(body.get("description") or "")
+        if not description.strip() and body.get("accent"):  # the Customize panel's accent and voice
+            persona = self.core.personas.get(request.params["slug"])
+            description = traits.describe_voice(str(body.get("accent") or ""), str(body.get("gender") or ""),
+                                                self.core.talk_values(persona))
         try:
             persona = self.core.personas.design_voice(request.params["slug"], description, self.core.designer)
         except ImportError:
@@ -277,7 +344,7 @@ class Api:
             raise HttpError(502, f"The voice couldn't be designed: {exc}") from None
         if persona.slug == self.core.settings.persona:
             self.core.use_persona(persona.slug)
-        return persona.public(self.core.home)
+        return self.core.persona_view(persona)
 
     # Voice ID ---------------------------------------------------------------------------------------------------
     def voiceid(self, request: Request) -> dict[str, Any]:
@@ -332,8 +399,16 @@ class Api:
         return {"remote_enabled": self.core.settings.remote.enabled, "tailscale": {"hostname": hostname,
                                                                                   "problem": problem},
                 "address": f"https://{hostname}/remote" if hostname else "",
-                "paired": [asdict(d) for d in self.core.devices.list()], "targets": self.core.targets.list()}
+                "paired": [asdict(d) for d in self.core.devices.list()], "targets": self._targets()}
 
+
+    def _targets(self) -> list[dict[str, Any]]:
+        """The targets, with the workbench's desktop where Qwen's tunnel shows it (not the link setup saved)."""
+        found = self.core.targets.list()
+        for target in found:
+            if target.get("kind") == "workbench" and self.core.settings.noca.workbench_vm:
+                target["desktop_url"] = self.core.desktop.page()
+        return found
     def pair(self, request: Request) -> dict[str, Any]:
         if not self.core.settings.remote.enabled:
             raise HttpError(409, "Turn on remote access first.")
@@ -357,20 +432,35 @@ class Api:
         if action == "start":
             self.core.targets.start(request.params["tid"])
         elif action == "stop":
+            self.core.desktop.stop()
             self.core.targets.stop(request.params["tid"])
+        elif action == "desktop":  # the workspace window's view: for the Mac app only, since it holds the password
+            view_only = request.json().get("view_only", True) is not False
+            try:
+                return self.core.open_desktop(request.params["tid"], view_only=view_only)
+            except (TargetError, DesktopError) as exc:
+                raise HttpError(503, str(exc)) from None
         else:
             raise HttpError(404, f"Targets can't {action}.")
         return {"ok": True}
 
+    def workspace(self, request: Request) -> dict[str, Any]:
+        """The workspace window's trail (work/trail.py), with the project being built, if any."""
+        listing = self.core.trail.listing()
+        current = self.core.runner.current
+        project = self.core.store.project(current) if current else None
+        listing["project"] = project.title if project is not None else ""
+        return listing
+
     # Rules and memory -------------------------------------------------------------------------------------------
     def rules(self, request: Request) -> dict[str, Any]:
         return {"rules": [asdict(rule) for rule in self.core.rules.list()], "facts": self.core.facts.list(),
-                "style": self.core.style.lines()}
+                "style": self.core.grow.lines(self.core.persona().slug)}
 
     def reset_style(self, request: Request) -> dict[str, Any]:
-        """Back to the persona's own way of talking (the Rules tab's Reset)."""
-        self.core.style.reset()
-        self.core.use_persona(self.core.settings.persona, save=False)
+        """What Grow learned for the persona in use, taken back (the Rules tab's Reset): its sliders are left alone."""
+        self.core.grow.reset(self.core.persona().slug)
+        self.core.apply_voice()
         return {"style": []}
 
     def add_rule(self, request: Request) -> dict[str, Any]:

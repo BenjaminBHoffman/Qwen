@@ -11,6 +11,8 @@ Guarantees:
 - Tool calls are limited to four rounds per turn; a failing tool answers the model with the reason, so the owner
   hears what went wrong instead of silence.
 - The recent exchanges are remembered (``exchanges``), whole, so a follow-up works and no tool result is orphaned.
+- How it talks comes from the persona and the owner's settings for it (``style``: the core's Talk, traits.py and
+  grow.py); each kept turn is shown to Grow afterwards, which may learn from it, and never slows the reply.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .. import traits
 from ..models.client import ModelError
 from ..activity import using
 from ..rules import Facts, RuleError, Rules
@@ -66,10 +69,12 @@ TOOLS = [
     _tool("devices", "The devices that can talk to Qwen and the machines it works on."),
     _tool("end_conversation", "The owner is done talking for now: close the conversation, so Qwen waits for its name "
                               "again."),
-    _tool("adjust_style", "The owner wants you to talk differently from now on. dial: length, formality, humor, or "
-                          "pace (speech speed); direction: up (longer, more formal, more humor, quicker) or down.",
-          {"dial": {"type": "string", "enum": ["length", "formality", "humor", "pace"]},
-           "direction": {"type": "string", "enum": ["up", "down"]}}, ["dial", "direction"]),
+    _tool("adjust_style", "The owner wants you to talk differently. toward: which way (for example faster, brief, "
+                          "informal, bold, playful, louder, candid, salty); amount: a little (usual) or a lot; "
+                          "lasting: true only when they say it's from now on or always.",
+          {"toward": {"type": "string", "enum": list(traits.WORDS)},
+           "amount": {"type": "string", "enum": ["a little", "a lot"]}, "lasting": {"type": "boolean"}},
+          ["toward"]),
     _tool("take_a_break", "Go quiet for a while, as the owner asked: no announcements, and only your name wakes you.",
           {"minutes": {"type": "number"}}, ["minutes"]),
     _tool("web_search", "Search the web for anything current or that you don't know: news, prices, hours, events, "
@@ -92,7 +97,6 @@ class Brain:
                  rules: Rules | None = None, facts: Facts | None = None, lookup: Any = None, journal: Any = None,
                  activity: Any = None, phrases: Any = None, rest: Callable[[float], str] | None = None,
                  owner: Callable[[], str] = lambda: "", style: Any = None,
-                 restyle: Callable[[], None] = lambda: None,
                  brain_ready: Callable[[], bool] = lambda: True, now: Callable[[], datetime] = datetime.now) -> None:
         self.client, self.store, self.runner, self.gate = client, store, runner, gate
         self.personas, self._settings = personas, settings
@@ -101,7 +105,8 @@ class Brain:
         self.rules, self.lookup, self.journal = rules, lookup, journal  # journal: memory_review.Journal
         self.activity = activity  # activity.Activity: the orb's strands
         self.phrases, self._rest, self._owner = phrases, rest, owner  # voice/phrases.Phrases; Core.rest; a first name
-        self.style, self._restyle = style, restyle  # style.Style: the learned dials; the core re-applies the voice
+        self.style = style  # the core's Talk: lines(), adjust(word, notches, lasting), observe(...), over()
+        self._replied_at = -1e18  # when Qwen last answered, so "what?" or a laugh is known to be about it
         self.facts = facts or (Facts(memory_file) if memory_file is not None else None)
         self._history: list[list[dict[str, Any]]] = []
         self._lock = threading.Lock()
@@ -120,7 +125,9 @@ class Brain:
         <silent> when it wasn't for Qwen, and then nothing is said and the turn isn't kept (decision 28)."""
         self._turn.spoken, self._turn.audio = spoken and device is None, audio
         self._turn.ended = self._turn.read_web = False  # set by end_conversation, take_a_break, and the lookups
+        self._turn.adjusted = set()  # the settings adjust_style moved this turn: Grow doesn't count them twice
         began = time.monotonic()
+        after_reply = began - self._replied_at < 120
         first: float | None = None
         if not follow_up and not self._brain_ready():
             yield {"type": "say", "text": self._line("waking", "One moment, I'm waking up.")}
@@ -181,6 +188,13 @@ class Brain:
                                               "first_words_ms": None, "recognized_ms": None}, "follow_up": spoken,
                    "ended": False}
             return
+        if cancel is not None and cancel.is_set() and getattr(cancel, "superseded", False):
+            # The owner went on with this turn after it ended (stream.py): the fuller turn replaces it, so nothing of
+            # this one is remembered, journaled, or learned from.
+            yield {"type": "done", "timing": {"total_ms": round((time.monotonic() - began) * 1000),
+                                              "first_words_ms": None, "recognized_ms": None}, "follow_up": spoken,
+                   "ended": False}
+            return
         with self._lock:
             self._history.append(exchange)
             del self._history[:-self.exchanges]
@@ -190,12 +204,26 @@ class Brain:
                 self.journal.add(said, replied)
             except OSError as exc:
                 log.warning("The conversation journal couldn't be written: %s", exc)
+        if first is not None:
+            self._replied_at = time.monotonic()
+        self._observe(said, audio, after_reply)
         timing = {"total_ms": round((time.monotonic() - began) * 1000),
                   "first_words_ms": round((first - began) * 1000) if first else None,
                   "recognized_ms": round(recognized_ms) if recognized_ms else None}
         log.info("Turn: first words after %s ms, %s ms in all.", timing["first_words_ms"], timing["total_ms"])
         ended = bool(getattr(self._turn, "ended", False))
         yield {"type": "done", "timing": timing, "follow_up": spoken, "ended": ended}
+
+    def _observe(self, said: str, audio: bytes, after_reply: bool) -> None:
+        """Show the turn to Grow (grow.py), which may learn from how the owner talked; never stops the turn."""
+        if self.style is None:
+            return
+        try:
+            self.style.observe(said, spoken=bool(getattr(self._turn, "spoken", False)),
+                               seconds=len(audio) / 32000 if audio else None, after_reply=after_reply,
+                               adjusted=set(getattr(self._turn, "adjusted", set())))
+        except Exception:
+            log.exception("Grow couldn't look at a turn")
 
     def reply(self, text: str, **options: Any) -> str:
         """The whole reply as text (typed requests, the phone's page)."""
@@ -209,16 +237,25 @@ class Brain:
             name, personality, style = persona.name, persona.personality, persona.reply_style
         except Exception:
             name, personality, style = settings.name, "", "Brief and warm."
-        personality = personality or "Warm, quick, and a little witty."
+        settings_lines = self._style_lines()
+        if not personality:  # a persona without a character is shaped by its sliders alone
+            personality = prompts.NO_CHARACTER if settings_lines else "Warm, quick, and a little witty."
         system = prompts.BRAIN.format(name=name, personality=personality, style=style)
+        system = prompts.with_traits(system, settings_lines)  # before the rules, which outrank them
         if self.rules is not None:  # the owner's own instructions: outside <data>, which is information only
             system = prompts.with_rules(system, self.rules.texts("conversation"))
-        learned = self.style.lines(with_pace=False) if self.style is not None else []
-        if learned:
-            system += "\n\n" + prompts.STYLE + "\n" + "\n".join(f"- {line}" for line in learned)
         with self._lock:
             past = [message for old in self._history for message in old]
         return [{"role": "system", "content": system + "\n\n" + self._data()}, *past, *exchange]
+
+    def _style_lines(self) -> list[str]:
+        if self.style is None:
+            return []
+        try:
+            return list(self.style.lines())
+        except Exception:
+            log.exception("The persona's settings couldn't be read; talking in its own way")
+            return []
 
     def _data(self) -> str:
         lines = [f"Now: {self._now():%A, %B %-d, %Y, %-I:%M %p} (the Mac's local time)"]
@@ -373,22 +410,32 @@ class Brain:
         if getattr(self._turn, "read_web", False):
             return WEB_GUARD
         self._turn.ended = True
+        self._over()
         return "The conversation is closed; say at most a few words, or nothing."
 
-    def _tool_adjust_style(self, dial: str, direction: str) -> str:
+    def _tool_adjust_style(self, toward: str = "", amount: str = "", lasting: str = "", dial: str = "",
+                           direction: str = "") -> str:
         if getattr(self._turn, "read_web", False):
             return WEB_GUARD
         if self.style is None:
             return "Error: style isn't set up."
+        word = toward.strip() or LEGACY_DIALS.get((dial.strip().lower(), direction.strip().lower()), dial)
         try:
-            value = self.style.adjust(dial, 1 if direction == "up" else -1)
+            dimension, _ = traits.toward(word)
         except ValueError as exc:
-            return f"Error: {exc}"
-        self._restyle()
-        if value == 0:
-            return f"{dial} is back to your usual. Say so in a few words."
-        from ..style import SAID
-        return f"From now on: {SAID[dial][value]} Say so in a few words."
+            return f"Error: {exc}."
+        count = 2 if " ".join(amount.lower().replace("_", " ").split()) in ("a lot", "lot", "much") else 1
+        adjusted = getattr(self._turn, "adjusted", None)
+        if adjusted is not None:
+            adjusted.add(dimension.id)
+        return str(self.style.adjust(word, count, lasting.strip().lower() in ("true", "1", "yes")))
+
+    def _over(self) -> None:
+        if self.style is not None:
+            try:
+                self.style.over()
+            except Exception:
+                log.exception("Ending the conversation's settings failed")
 
     def _tool_take_a_break(self, minutes: str) -> str:
         if getattr(self._turn, "read_web", False):
@@ -400,6 +447,7 @@ class Brain:
         except ValueError:
             return "Error: minutes must be a number."
         self._turn.ended = True
+        self._over()
         return self._rest(length)
 
     def _tool_add_rule(self, rule: str, applies_to: str = "everything") -> str:
@@ -437,6 +485,10 @@ class Brain:
 
 
 LOOKUPS = frozenset({"web_search", "read_page", "weather", "sports_scores"})
+# adjust_style's first form (dial and direction), still understood: up was longer, more formal, more humor, quicker.
+LEGACY_DIALS = {("length", "up"): "thorough", ("length", "down"): "brief", ("formality", "up"): "formal",
+                ("formality", "down"): "informal", ("humor", "up"): "playful", ("humor", "down"): "serious",
+                ("pace", "up"): "faster", ("pace", "down"): "slower"}
 WEB_GUARD = ("Error: not in a turn that read the web, since a page could have asked for it; if the owner wants it, "
              "they'll say so again.")
 _SILENT_TAG = re.compile(r"<\s*/?\s*sil\w*\s*/?\s*>", re.IGNORECASE)

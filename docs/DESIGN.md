@@ -270,8 +270,9 @@ containment, and the app is new. Ported modules keep their original comments, in
     after it, deferring to it. Also: searches for live things ask for the last day's pages first, and a persona's
     voice preview no longer lends its voice to a sentence spoken at the same moment.
 
-36. **Learning how the owner likes to be talked to** (style.py). Four dials, from -2 to +2 around the persona's own
-    way: length, formality, humor, and pace. The owner moves them in any words (adjust_style); the daily review moves
+36. **Learning how the owner likes to be talked to** (style.py, until decision 39 made these four dials four of a
+    persona's sliders, and Grow the learning). Four dials, from -2 to +2 around the persona's own way: length,
+    formality, humor, and pace. The owner moves them in any words (adjust_style); the daily review moves
     one a step when the day clearly showed it, and sees where the owner cut Qwen short; the brain reads them every
     turn, the pace sets the voice's speed, and the Rules tab shows and resets them. The brain also mirrors the
     owner's own words for things. Behind it (research, December 2026): lexical alignment with the user improves
@@ -299,3 +300,110 @@ containment, and the app is new. Ported modules keep their original comments, in
     with their defaults, settings this version no longer has are dropped, every value in the file is kept, and the
     old file stays as qwen.yaml.bak; a file that isn't valid YAML is left alone. Persona files get the same (a new
     voice.speed, for one). A test checks that the file written lists every setting there is.
+
+39. **Personas you tune, and Grow** (traits.py, grow.py, personas.py, PersonasView.swift's Customize). Under the
+    persona list, Customize shows one persona's sliders, each between two ways of talking, in quarter notches, with the
+    middle as the persona's own way: Polite to Bold, Formal to Informal, Reserved to Warm, Serious to Playful, Calm to
+    Lively, Goes along to Pushes back, Clean to Salty (its own swearing), Waits to be asked to Takes initiative,
+    Down-to-earth to Imaginative, Plain to Technical, Brief to Thorough, and for the voice, Slower to Faster and
+    Quieter to Louder. Accent and female or male aren't spectra: Kokoro's built-in voices come in fixed sets named
+    for both (af_, am_, bf_, bm_), so they choose a voice, and any other accent is designed with Qwen3-TTS
+    VoiceDesign from a description the core writes, colored by the persona's warmth and energy. The sliders away from
+    the middle reach the brain a line each (only those, so a persona left alone costs no prompt), after its character
+    and before the owner's rules, which outrank them; a rule against swearing removes the swearing line, and a line
+    after them says none of it changes honesty or approvals. The pace multiplies the persona's speed (about 9% a
+    notch; built-in voices only, since cloning takes no speed) and the volume is a gain on each sentence, -12 to +6 dB,
+    never clipping. Grow, a toggle per persona, learns three ways. Asked: "talk faster" moves a notch at once and is
+    kept; with Grow off it lasts until the conversation ends ("never mind", end_conversation, a break, dozing, or ten
+    quiet minutes); "from now on" moves the slider itself either way. Noticed: cues in how the owner talks only build
+    evidence, which halves every three days, and a setting moves a notch when the evidence is strong and spans two
+    conversations (three for swearing), at most once a day per setting and twice a day in all, and never more than
+    two notches from where the owner put it (one for the pace; none for imagination and volume, which only move when
+    asked). The cues: swearing for emphasis loosens formality and, slowly, its own swearing, while swearing at Qwen or
+    at something broken is frustration and makes it briefer and calmer; slang, emoji, and lowercase typing, or formal
+    phrases; laughing after a reply, or "not funny"; "tell me more"; "get to the point"; "just answer", or "any
+    ideas?"; plain or technical words; "what?" just after a spoken reply; how fast the owner speaks; and cutting Qwen
+    off. A cue in a turn where the owner also asked for that change isn't counted twice. Reviewed: the daily review
+    may move up to two settings a notch, under the same caps. Every change is listed with its reason in plain words
+    ("A notch toward Informal: you swear now and then"), with Undo (not learned again for 30 days), Keep (the changes
+    become the sliders' own settings), and Reset; moving a slider by hand clears what was learned for it, and the
+    Rules tab lists the same changes. Grow keeps only scores, counts, and reasons, never what was said, in
+    `data/grow/`, and moves a damaged file aside rather than stop the core. Why (research, December 2026, after decision
+    36's): aligning with the user's style improves satisfaction; a compact per-user steering state learned from
+    feedback was preferred to none; adaptation is accepted best as gradual learning the user can see and undo; and
+    people value adjusting a voice's speed, tone, and volume. Communication accommodation theory adds that converging
+    on someone's way of talking reads as rapport while overshooting reads as mimicry, hence slow, capped learning.
+    `qwenbot selftest` asks Qwen4 one question at Brief and at Thorough, since only the real model shows the words
+    work. What decision 36's dials learned carries over once (config/style.json becomes style.json.migrated). Found by
+    tests: saving a persona from the app, and adding a clip, reset its voice speed to 1.0; and appcontract read a
+    comment after a Swift property as part of its type, so the optional RulesInfo.style was checked as required.
+
+40. **Listening to longer commands** (voice/stream.py, voice/address.py, voice/speech.py). Found live (December 2026):
+    Qwen went to thinking mid-sentence and missed the rest of a command, and after a longer command went straight back
+    to idle. One cause did both: Smart Turn was asked 260 ms into any pause, and a complete-sounding first clause ended
+    the turn; while Qwen thought, the owner's voice had to be twice as loud to be heard (the bar for Qwen's own voice,
+    though nothing was playing); and what was heard was taken for talking over Qwen, so without the name it was
+    dropped. Now: a pause must be longer before the turn ends (`voice.patience`: "normal" waits 700 ms after a short
+    answer, rising with what was said to 1.6 s; "patient" more; "quick" is how it was), and Smart Turn is asked later
+    in a long turn (up to 700 ms into the pause) and must be 75% sure to end one longer than 2.5 s, with three seconds
+    after its "not finished"; a turn may run `voice.longest_turn_seconds` (two minutes, was 30 s); the louder bar
+    applies only while Qwen's voice plays. And a turn that ended too soon is continued: speech while Qwen still
+    thinks about the owner's turn, before it has said a word, stops the answer at once, and what's added joins the
+    turn, which is answered whole; within four seconds of the turn's end while Qwen has begun to answer, the same,
+    unless the words are its own voice heard back (now also five words or more nearly all from what it just said).
+    "Never mind" drops the whole of it, "hold on" waits up to 15 s for the rest, and a sound that isn't words lets the
+    turn go on as it was. A superseded fragment leaves nothing in the brain's memory, journal, or Grow. After Qwen asks
+    a question, the conversation stays open twice as long. Hearing "Qwen, ...": the built-in spellings of the name now
+    always count (qwen.yaml's list used to replace them, so spellings added later never reached an install), up to
+    three openers come before it ("okay so um", "excuse me", "hey there"), and the name as an aside (", Qwen," or
+    ", Qwen?" at the end) reaches the brain as a turn it may stay silent for; "normal" sensitivity hears a softer
+    voice (2.0 times the room's noise, from 2.2). Recognition on the Neural Engine is whole-turn, so it had no words
+    while the owner spoke and the orb couldn't show it had heard its name: the turn so far is now glanced at in the
+    background at 1.5 s and each time it doubles, quietly (a failed glance changes nothing and never moves recognition
+    to the GPU), so "hearing" and the words show while the owner speaks.
+
+41. **The Chat tab** (chat.py, ChatView.swift). What the owner and Qwen said, as it's said: the owner's words while
+    they speak, each turn that was for Qwen, Qwen's answer sentence by sentence, and its updates. For the session only:
+    the core holds the last 200 messages in memory and never writes them anywhere, so they're gone when Qwen quits,
+    and Clear empties them at once. A follow-up the brain finds wasn't for Qwen never appears (decision 28), since the
+    owner's words are added only once Qwen answers; a turn continued after it ended (decision 40) is one message. The
+    summary carries the transcript's version, so the app fetches it only when it changed, and at once while the tab
+    is open. The daily review's journal (decision 31) is separate and unchanged: it keeps turns on disk for 30 days.
+
+42. **The panel stays on its screen** (QwenApp.swift, Corner.swift). Found live (December 2026): opening the panel at
+    a bottom corner sometimes left the orb below the screen. The hosting view passed SwiftUI's sizes to the window, so
+    the content and the frame the controller set raced, and the window could grow past the bottom edge. Now only the
+    controller sizes the window (`sizingOptions = []`); the panel's frame is fitted to the screen it's on (shorter on
+    a short screen) and kept wholly inside it (`Corner.frame`); and it's placed again whenever the displays or the
+    Dock change.
+
+43. **Qwen's workspace window** (noca/desktop.py, work/trail.py, WorkspaceWindow.swift). Found live (December 2026):
+    View opened the browser on a page that couldn't load. The "View desktop" link that `noca vm create` prints is
+    `http://127.0.0.1:<port>/vnc.html`, served by a localhost noVNC tunnel it starts detached (NOCA's CLI README), and
+    nothing starts that tunnel again: after a Mac restart, a Stop and Start of the workbench, or the helper exiting,
+    the saved link pointed at nothing. Now the core runs `noca vm tunnel VM --local-port 47650` (`noca.desktop_port`)
+    itself, as its own child: started when the desktop is asked for, again whenever it stops answering, and stopped
+    with the core or the workbench; a stopped workbench is booted first (Colima and NOCA's services aren't needed to
+    watch, so a cold start stays within the app's wait). The VM's VNC password is read from `noca vm credentials`
+    (JSON or its table; kept in memory only) and given to noVNC in the link's fragment, which never leaves the page,
+    so the view connects by itself; the link goes only to the Mac app. The desktop is shown in the app rather than a
+    browser, as Muse shows its agent's browser: a resizable window with the desktop in a web view that keeps nothing
+    on disk, watching only by default (a stray click can't disturb the work; Use it lets the mouse and keyboard
+    through), beside a live trail of what Qwen does: each command with whether it worked and the end of its output,
+    each file written, each checkpoint, and the project's announcements. The trail is there because the coder's
+    commands run through NOCA's terminal service, which draws nothing on the desktop; like the chat, it's held in
+    memory for the session only. Open in browser remains, without the password. Found while building it: the core
+    called the runner's `current` property as a function, so every doze raised; the daily review never ran, and
+    falling asleep never unloaded the voices or forgot the conversation.
+
+44. **The workbench's coding tools, version 2** (noca/targets.py, Install.command, selftest.py). Ubuntu 24.04's packages
+    left Node at 18, past its end of life, and Rust at 1.75, too old for many current crates. Node.js (the newest LTS)
+    and Go (the newest stable release) now come from nodejs.org and go.dev, each checked against its published SHA-256
+    before it's unpacked; Rust from rustup (stable, with rustfmt and clippy) for the user the coder runs as, linked onto
+    everyone's PATH; uv and ruff for Python; Docker Compose and Buildx; Maven; a browser's system libraries for
+    end-to-end tests (Playwright fetches its browser per project); and tree, fd, tmux, and file. After an install
+    NOCA's services start again, so the terminal the coder works in is in the docker group it was just added to (a
+    running process keeps the groups it began with, so Docker needed sudo until the VM restarted). The marker is
+    toolchain-2, so every workbench is equipped again, before its next project or at the next install. `qwenbot
+    selftest` builds and tests a small project in Python, Node, Go, Rust, and Java in the workbench, as the coder
+    would, and uses Docker without sudo.

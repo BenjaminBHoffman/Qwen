@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import subprocess
 import unittest
 from collections.abc import Callable
 from types import SimpleNamespace
@@ -205,13 +206,33 @@ class Equipper:
 
 class EquipTests(TempHome):
     def test_the_workbench_gets_its_coding_tools_once(self):
-        runner = Equipper()
-        targets = targets_for(runner, FakeNoca())
+        runner, noca = Equipper(), FakeNoca()
+        targets = targets_for(runner, noca)
         self.assertFalse(targets.equipped("vm-1"))
         self.assertEqual(targets.equip("vm-1"), "installed")
-        self.assertIn("default-jdk-headless docker.io gh", runner.calls[-1][-1])
+        self.assertIn("docker.io docker-compose-v2 docker-buildx gh", runner.calls[-1][-1])
+        self.assertIn(["vm", "services", "restart", "vm-1"], noca.calls)  # so the terminal is in the docker group
         self.assertTrue(targets.equipped("vm-1"))
+        restarts = noca.calls.count(["vm", "services", "restart", "vm-1"])
         self.assertEqual(targets.equip("vm-1"), "already there")
+        self.assertEqual(noca.calls.count(["vm", "services", "restart", "vm-1"]), restarts)  # nothing new: no restart
+
+    def test_the_tools_are_current_and_each_download_is_checked(self):
+        from qwenbot.noca.targets import EQUIP, TOOLCHAIN, TOOLCHAIN_MARK
+
+        self.assertTrue(TOOLCHAIN_MARK.endswith("toolchain-2"))  # so every workbench is equipped again
+        for old in ("nodejs", "npm", "golang-go", "rustc", "cargo"):  # Ubuntu's are too old: from their makers instead
+            self.assertNotIn(old, TOOLCHAIN.split())
+        self.assertIn("https://nodejs.org/dist/index.json", EQUIP)
+        self.assertIn('grep "  $file\\$" | (cd "$work" && sha256sum -c --quiet -)', EQUIP)  # Node's checksum
+        self.assertIn('echo "$go_sum  $work/$go_file" | sha256sum -c --quiet -', EQUIP)  # Go's
+        self.assertIn('curl --proto "=https" --tlsv1.2 -fsSL https://sh.rustup.rs', EQUIP)
+        self.assertIn("go env -w GOTOOLCHAIN=auto", EQUIP)
+        self.assertIn("pipx install --force", EQUIP)
+        self.assertIn('|| echo "note: the browser libraries', EQUIP)  # optional: never fails the install
+        self.assertNotIn("@", EQUIP.replace("playwright@latest", ""))  # every placeholder filled
+        checked = subprocess.run(["bash", "-n"], input=EQUIP, text=True, capture_output=True)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
 
     def test_a_failed_install_says_why(self):
         with self.assertRaises(TargetError) as caught:

@@ -65,10 +65,18 @@ def trim(text: str) -> str:
 
 class Workspace:
     def __init__(self, transport: Transport, root: str, *, command_timeout: int = 300,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
+                 sleep: Callable[[float], None] = time.sleep, trail: Callable[..., None] | None = None) -> None:
         self.transport, self.root = transport, root.rstrip("/") or "/"
         self.command_timeout = command_timeout
         self._sleep = sleep
+        self._trail = trail  # the workspace window's trail (work/trail.py): each command, file, and checkpoint
+
+    def _record(self, kind: str, text: str, detail: str = "", ok: bool | None = None) -> None:
+        if self._trail is not None:
+            try:
+                self._trail(kind, text, detail, ok)
+            except Exception:  # the trail is only shown; it never stops the work
+                pass
 
     def resolve(self, path: str) -> str:
         joined = posixpath.normpath(posixpath.join(self.root, path or "."))
@@ -76,8 +84,16 @@ class Workspace:
             raise WorkspaceError(f"{path} is outside the project folder; keep files under {self.root}.")
         return joined
 
-    def run(self, command: str, *, cwd: str | None = None, timeout: int | None = None) -> tuple[int, str]:
-        """Run ``command`` in the project folder (or ``cwd`` inside it); returns the exit code and the output."""
+    def run(self, command: str, *, cwd: str | None = None, timeout: int | None = None,
+            quiet: bool = False) -> tuple[int, str]:
+        """Run ``command`` in the project folder (or ``cwd`` inside it); returns the exit code and the output. It goes
+        on the trail unless it's ``quiet`` housekeeping."""
+        code, output = self._run(command, cwd=cwd, timeout=timeout)
+        if not quiet:
+            self._record("command", command, output, code == 0)
+        return code, output
+
+    def _run(self, command: str, *, cwd: str | None, timeout: int | None) -> tuple[int, str]:
         limit = max(5, min(int(timeout or self.command_timeout), 4 * 3600))
         body = {"command": command, "timeout": limit, "working_directory": self.resolve(cwd or ".")}
         if limit <= SYNC_LIMIT:
@@ -106,7 +122,7 @@ class Workspace:
             content = body.get("content", body.get("output"))
             if isinstance(content, str):
                 return content
-        code, output = self.run(f"cat -- {shlex.quote(full)}")
+        code, output = self.run(f"cat -- {shlex.quote(full)}", quiet=True)
         if code != 0:
             raise FileNotFoundError(f"{path} couldn't be read: {output.strip()[:300]}")
         return output
@@ -115,15 +131,17 @@ class Workspace:
         full = self.resolve(path)
         if len(content.encode()) > 512 * 1024:
             raise WorkspaceError(f"{path} would be over 512 KB; split it into smaller files.")
-        self.run(f"mkdir -p -- {shlex.quote(posixpath.dirname(full))}", timeout=30)
+        self.run(f"mkdir -p -- {shlex.quote(posixpath.dirname(full))}", timeout=30, quiet=True)
         response = self.transport.request("terminal", "POST", "/file/write", {"path": full, "content": content},
                                           timeout=60)
         body = response.body if isinstance(response.body, dict) else {}
         if response.status != 200 or body.get("success") is False:
             raise WorkspaceError(f"{path} couldn't be written: {body.get('error') or response.status}")
+        lines = content.count("\n") + (0 if content.endswith("\n") or not content else 1)
+        self._record("file", posixpath.relpath(full, self.root), f"{lines} line{'s' if lines != 1 else ''}")
 
     def exists(self, path: str) -> bool:
-        code, _ = self.run(f"test -e {shlex.quote(self.resolve(path))}", timeout=15)
+        code, _ = self.run(f"test -e {shlex.quote(self.resolve(path))}", timeout=15, quiet=True)
         return code == 0
 
     def listing(self, path: str = "", depth: int = 2) -> str:
@@ -132,7 +150,7 @@ class Workspace:
         code, output = self.run(
             f"find {where} -maxdepth {depth} \\( -name .git -o -name node_modules -o -name .venv -o -name "
             f"__pycache__ -o -name dist -o -name build \\) -prune -o -print | sed 's#^{self.root}/##' | head -400",
-            timeout=30)
+            timeout=30, quiet=True)
         return output.strip() or "(empty)"
 
     def ensure(self) -> None:
@@ -154,13 +172,17 @@ class Workspace:
     def commit(self, message: str) -> str:
         """Commit everything as one checkpoint; returns the short commit id ("" when nothing changed)."""
         code, output = self.run(f"git add -A && (git diff --cached --quiet || git commit -qm {shlex.quote(message)})"
-                                " && git rev-parse --short HEAD", timeout=120)
-        return output.strip().splitlines()[-1] if code == 0 and output.strip() else ""
+                                " && git rev-parse --short HEAD", timeout=120, quiet=True)
+        commit = output.strip().splitlines()[-1] if code == 0 and output.strip() else ""
+        if commit:
+            self._record("commit", message, commit, True)
+        return commit
 
     def diff(self, since: str = "") -> str:
         base = shlex.quote(since) if since else "$(git hash-object -t tree /dev/null)"
-        code, stat = self.run(f"git add -A && git diff --cached --stat {base}", timeout=60)
-        code2, full = self.run(f"git diff --cached {base} -- . ':(exclude)*.lock' | head -c 60000", timeout=60)
+        code, stat = self.run(f"git add -A && git diff --cached --stat {base}", timeout=60, quiet=True)
+        code2, full = self.run(f"git diff --cached {base} -- . ':(exclude)*.lock' | head -c 60000", timeout=60,
+                               quiet=True)
         return trim((stat if code == 0 else "") + "\n" + (full if code2 == 0 else ""))
 
 

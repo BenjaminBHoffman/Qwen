@@ -12,6 +12,15 @@ final class CornerTests: XCTestCase {
         XCTAssertEqual(Corner.topLeft.origin(for: size, in: screen), CGPoint(x: 16, y: 663))
     }
 
+    func testTheOpenPanelFitsAShortScreenAndStaysOnIt() {
+        let short = CGRect(x: 0, y: 0, width: 1280, height: 600)
+        let frame = Corner.bottomRight.frame(for: CGSize(width: 390, height: 680), in: short)
+        XCTAssertEqual(frame, CGRect(x: 874, y: 16, width: 390, height: 568))
+        XCTAssertTrue(short.contains(frame))
+        let lower = CGRect(x: 0, y: -900, width: 1440, height: 875)  // a second screen, below the first
+        XCTAssertTrue(lower.contains(Corner.bottomRight.frame(for: CGSize(width: 390, height: 680), in: lower)))
+    }
+
     func testADroppedPanelSnapsToTheNearestCorner() {
         XCTAssertEqual(Corner.nearest(to: CGRect(x: 1000, y: 600, width: 196, height: 196), in: screen), .topRight)
         XCTAssertEqual(Corner.nearest(to: CGRect(x: 100, y: 50, width: 196, height: 196), in: screen), .bottomLeft)
@@ -73,6 +82,44 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(summary.current?.phase, "Milestone 2: Scaling")
         XCTAssertEqual(summary.approvals.first?.projectId, "ab12")
         XCTAssertEqual(summary.models.roles["brain"]?.sizeGb, 24)
+    }
+
+    func testAPersonaListWithSlidersAndGrowDecodes() throws {
+        let json = """
+        {"active": "qwen", "voices": ["af_heart"], "cloning": true,
+         "personas": [{"slug": "qwen", "name": "Qwen", "personality": "Calm.", "reply_style": "",
+                       "voice": {"builtin": "af_heart", "clip": "", "transcript": "", "rights": "", "speed": 1.0,
+                                 "has_clip": false},
+                       "traits": {"formality": 0.5, "pace": -0.25}, "effective": {"formality": 0.75, "pace": -0.25},
+                       "grow": true, "notes": {"formality": "Grow moved it a notch toward Informal."},
+                       "changes": [{"id": "a1b2", "dimension": "formality", "source": "noticed",
+                                    "text": "A notch toward Informal: you swear now and then", "when": "Dec 22"}]}],
+         "dimensions": [{"id": "formality", "group": "Manner", "title": "Formality", "low": "Formal",
+                         "high": "Informal", "help": "How polished or relaxed its words are."}],
+         "voice_choices": [{"name": "af_heart", "accent": "American", "gender": "Female"}],
+         "designed_accents": ["Irish"]}
+        """
+        let client = CoreClient(home: URL(fileURLWithPath: "/tmp"))
+        let list = try client.decoder.decode(PersonaList.self, from: Data(json.utf8))
+        let qwen = try XCTUnwrap(list.personas.first)
+        XCTAssertEqual(qwen.traits?["formality"], 0.5)  // the sliders' ids are single words: keys stay as they are
+        XCTAssertEqual(qwen.effective?["formality"], 0.75)
+        XCTAssertEqual(qwen.changes?.first?.when, "Dec 22")
+        XCTAssertEqual(list.dimensions?.first?.high, "Informal")
+        XCTAssertEqual(list.voiceChoices?.first?.accent, "American")
+        XCTAssertEqual(list.designedAccents, ["Irish"])
+    }
+
+    func testTheChatTranscriptDecodes() throws {
+        let json = """
+        {"version": 4, "limit": 200, "messages": [
+          {"id": 1, "who": "you", "text": "Qwen, what's the weather?", "kind": "spoken", "time": "14:05"},
+          {"id": 2, "who": "qwen", "text": "Sunny.", "kind": "spoken", "time": "14:05"}]}
+        """
+        let client = CoreClient(home: URL(fileURLWithPath: "/tmp"))
+        let chat = try client.decoder.decode(ChatLog.self, from: Data(json.utf8))
+        XCTAssertEqual(chat.messages.map(\.who), ["you", "qwen"])
+        XCTAssertEqual(chat.messages.last?.text, "Sunny.")
     }
 
     func testRMSOfSilenceAndASquareWave() {

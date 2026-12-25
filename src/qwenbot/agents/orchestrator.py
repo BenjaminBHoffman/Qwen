@@ -314,7 +314,7 @@ class Orchestrator:
 
     @staticmethod
     def _head(workspace: Any) -> str:
-        code, output = workspace.run("git rev-parse --short HEAD", timeout=30)
+        code, output = workspace.run("git rev-parse --short HEAD", timeout=30, quiet=True)
         return output.strip() if code == 0 else ""
 
 

@@ -44,6 +44,7 @@ class EventFeed:
         self._lock = threading.Lock()
         self._clock = clock
         self.last_id = 0
+        self.listeners: list[Callable[[Event], None]] = []  # told of each event as it's added (the Chat tab's)
 
     def add(self, kind: str, say: str, show: str = "", *, target: str = "", speak: bool = True,
             follow_up: bool = False, listen: float = 0.0, **extra: str) -> Event:
@@ -52,7 +53,12 @@ class EventFeed:
             event = Event(self.last_id, kind, say.strip(), (show or say).strip(), speak, "", target, follow_up,
                           listen, self._clock(), extra=dict(extra))
             self._events.append(event)
-            return event
+        for listener in list(self.listeners):
+            try:
+                listener(event)
+            except Exception:  # a listener never stops an announcement
+                pass
+        return event
 
     def after(self, event_id: int) -> list[Event]:
         with self._lock:

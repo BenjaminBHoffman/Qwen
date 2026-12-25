@@ -48,6 +48,16 @@ fails, paste its output (and `qwenbot doctor`'s) into the chat.
 
 ## 3. NOCA and the workbench
 
+- [ ] Devices tab, View workspace: Qwen's workspace window opens with the workbench's desktop, connected without asking
+      for a password. If it asks, `noca vm credentials <vm>` shows the password; paste what that command prints into
+      the chat (with the password blanked out) so Qwen can read it next time. Watch keeps your mouse out; Use it lets
+      you type in the VM.
+- [ ] After restarting the Mac, and after Stop and Start in the Devices tab, View workspace still works (the core opens
+      the tunnel again; its log is `~/qwen-home/data/logs/desktop-tunnel.log`).
+- [ ] While a project builds, the window's trail shows each command, file, and checkpoint as it happens.
+- [ ] The next project (or `qwenbot noca equip`) installs version 2 of the coding tools; `qwenbot selftest` then shows
+      "Building and testing in the workbench" with Python, Node, Go, Rust, Java, and Docker.
+
 - [ ] `qwenbot noca setup` finishes every step. Things I couldn't confirm from NOCA's docs:
   - [ ] the name `noca vm create` prints is also the Multipass instance's name (delivery uses it);
   - [ ] `noca vm add local` names the target in its output (otherwise it's recorded as `local`);
@@ -90,6 +100,26 @@ fails, paste its output (and `qwenbot doctor`'s) into the chat.
       speech-server doesn't have.
 - [ ] "Qwen, shorter answers" and "Qwen, talk slower" take effect at once and show in the Rules tab, which resets
       them.
+- [ ] Personas tab, Customize (under the persona list): the sliders appear in three groups (Manner, Thinking,
+      Voice); dragging one and letting go saves it once (`~/qwen-home/personas/<name>.yaml`, under traits), and the
+      next reply follows it. Center all sliders puts them back to the persona's own way.
+- [ ] Grow on: "Qwen, talk faster" is a notch faster at once and appears under What Grow learned, with Undo and the
+      day; Keep all moves the sliders there. Grow off: it lasts until "never mind" or two quiet minutes, and "Qwen,
+      from now on talk faster" moves the slider itself.
+- [ ] Hear plays the persona at its own pace and loudness; the Volume slider makes Qwen quieter or louder.
+- [ ] Accent (American, British) and Female or Male pick among the built-in voices; Another accent, then Design the
+      voice, makes one in about half a minute that the persona keeps.
+- [ ] `qwenbot selftest` shows "The Customize sliders, on Qwen4" with fewer words at Brief than at Thorough.
+- [ ] A long command with pauses in it ("Qwen, make me a tool that tracks my runs... and saves them... with weekly
+      totals") is heard to the end and answered once, whole. Going on just after Qwen starts thinking stops it and
+      it hears you out. If it still cuts in, set `voice.patience: patient` in qwen.yaml; if it's slow to answer
+      short things, `quick`.
+- [ ] "Qwen, ..." shows "hearing" within about two seconds of starting to speak, with your words; "What's the
+      weather, Qwen?" is answered; after Qwen asks a question, you have time to answer without its name.
+- [ ] Chat tab: each turn and answer appears as it happens, your words while you speak; Clear empties it; after
+      quitting and reopening Qwen it's empty.
+- [ ] Opening the panel at each corner, on each screen, keeps the whole panel and the orb on the screen, on a short
+      screen too; unplugging or rearranging a display moves it back into a corner.
 - [ ] `qwenbot selftest`'s speech recognition check scores 85% or more (if so, misheard words come from the
       microphone or the room, not the recognizer).
 - [ ] `qwenbot selftest` shows the coding tools in the workbench and the web lookups answering.

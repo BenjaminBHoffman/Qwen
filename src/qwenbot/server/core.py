@@ -5,7 +5,12 @@
     every model call -> the gateway -> the scheduler -> one llama-server per core
 
 It also answers the audio stream's hooks (voice/stream.py, from the old project): ``transcriber``,
-``converse_stream``, ``voice``, ``seconds_of``, ``lifecycle``, ``events``, and ``announcer``.
+``converse_stream``, ``voice``, ``seconds_of``, ``lifecycle``, ``events``, ``announcer``, ``interrupted``, and
+``conversation_over``.
+
+How Qwen talks (decision 39): the active persona's sliders (personas.py), plus what Grow learned (grow.py), plus what
+was asked for this conversation with Grow off, are its settings (``talk_values``). The brain gets them as prompt
+lines through ``Talk``; the voice gets the pace as its speed and the volume as a gain on each sentence.
 """
 
 from __future__ import annotations
@@ -37,13 +42,15 @@ from ..models.scheduler import Scheduler, run_housekeeping
 from ..models.server import EngineServer
 from ..noca.cli import Noca
 from ..noca.targets import Targets
-from ..personas import PersonaError, Personas
+from ..personas import Persona, PersonaError, Personas
 from ..plugins.registry import Plugins
 from ..activity import Activity, using
 from ..agents.lookup import Lookup
 from ..memory_review import Journal, Review
 from ..rules import Facts, Rules
-from ..style import Style
+from .. import traits
+from ..grow import Grow, Signal, signals as grow_signals, words_per_minute
+from ..util.fsutil import read_json
 from ..voice.neural import NeuralKokoro, NeuralTranscriber, SpeakerEmbedder, SpeechServer
 from ..voice.tts import VoiceDesigner
 from ..voice.turn import SmartTurn
@@ -52,7 +59,10 @@ from ..voice.phrases import Phrases
 from ..voice import lexicon
 from ..voice.pronounce import Pronouncer
 from ..voice.voiceid import VoiceID
-from ..work.events import EventFeed
+from ..work.events import Event, EventFeed
+from ..work.trail import Trail
+from ..chat import ChatLog
+from ..noca.desktop import Desktop
 from ..work.gate import Gate
 from ..work.runner import Runner
 from ..work.store import Project, Store
@@ -75,6 +85,26 @@ class Remote:
     def device(self, cookie: str | None, authorization: str | None) -> str | None:
         found = self.core.devices.check(key_from_cookie(cookie) or key_from_authorization(authorization))
         return found.name if found else None
+
+
+class Talk:
+    """How Qwen talks, for the brain: the active persona's settings, what the owner asks to change, and each turn for
+    Grow to learn from."""
+
+    def __init__(self, core: Core) -> None:
+        self.core = core
+
+    def lines(self) -> list[str]:
+        return self.core.talk_lines()
+
+    def adjust(self, word: str, count: int, lasting: bool) -> str:
+        return self.core.adjust_talk(word, count, lasting)
+
+    def observe(self, said: str, **turn: Any) -> None:
+        self.core.observe_turn(said, **turn)
+
+    def over(self) -> None:
+        self.core.conversation_over()
 
 
 class Core:
@@ -104,10 +134,13 @@ class Core:
         self.client = client or ModelClient(self.gateway.url)
         self.store = Store(self.home.db)
         self.events = EventFeed()
+        self.chat = ChatLog()  # the Chat tab's transcript: this session only, in memory (decision 41)
+        self.events.listeners.append(self._chat_update)
         self.announcer = self.events
         self.gate = Gate(self.store, self.events, lambda: self.settings.noca.mac_approval)
         self.rules = Rules(self.home.rules_file)
-        self.style = Style(self.home.config / "style.json")
+        self.grow = Grow(self.home.data / "grow")  # what each persona learned (decision 39)
+        self._volume = 1.0  # the active persona's loudness, as a gain on each sentence
         self.facts = Facts(self.home.memory_file)
         self.activity = Activity()
         self.phrases = Phrases(self.owner)  # Qwen's own quick lines, varied (voice/phrases.py)
@@ -117,9 +150,14 @@ class Core:
         self.lookup.activity = self.activity
         self.journal = Journal(self.home.data / "conversations")
         self.review = Review(self.journal, self.facts, self.client, self.home.data / "memory-review.json",
-                             style=self.style)
+                             nudge=self.review_nudge)
         self.noca = noca or Noca()
         self.targets = Targets(lambda: self.settings, self.home.noca_state, noca=self.noca)
+        # The workspace window (decision 43): the workbench's desktop through a tunnel the core keeps open, and the
+        # trail of what Qwen runs and writes there, in memory for this session only.
+        self.desktop = Desktop(self.noca, self.home.logs, port=lambda: self.settings.noca.desktop_port)
+        self.trail = Trail()
+        self.events.listeners.append(self._trail_update)
         work = self.settings.work
         self.orchestrator = Orchestrator(self.client, self.store, self.gate, self.events,
                                          max_milestones=work.max_milestones, review_rounds=work.review_rounds,
@@ -135,6 +173,7 @@ class Core:
         for slug, changes in self.personas.sync().items():
             log.info("Brought the %s persona up to date: %s.", slug, "; ".join(changes))
         self.personas.seed()
+        self._carry_over_dials()
         self.plugins = Plugins(self.home.mcp_file, self.home.logs, core_status=self.core_plugins)
         self.devices = Devices(self.home.devices, self.home.pairing)
         self.remote = Remote(self)
@@ -143,8 +182,7 @@ class Core:
                            personas=self.personas, settings=lambda: self.settings, persona_changed=self.use_persona,
                            devices=self.devices_text, plugins=self.plugins, rules=self.rules, facts=self.facts,
                            lookup=self.lookup, journal=self.journal, activity=self.activity,
-                           phrases=self.phrases, rest=self.rest, owner=self.owner, style=self.style,
-                           restyle=lambda: self.use_persona(self.settings.persona, save=False),
+                           phrases=self.phrases, rest=self.rest, owner=self.owner, style=Talk(self),
                            brain_ready=lambda: self.scheduler.status()["roles"]["brain"]["state"] == "loaded")
         self.speech_server = SpeechServer(self.settings.voice.speech_server_port, self.home.log("speech-server"))
         self.transcriber = self._transcriber() if transcriber == "auto" else transcriber
@@ -184,6 +222,7 @@ class Core:
 
     def stop(self) -> None:
         self.stop_event.set()
+        self.desktop.stop()
         self.runner.shutdown()
         self.gateway.stop()
         self.plugins.close()
@@ -197,16 +236,51 @@ class Core:
     # The audio stream's hooks -----------------------------------------------------------------------------------
     def converse_stream(self, text: str, *, spoken: bool = True, device: str | None = None,
                         recognized_ms: float | None = None, cancel: threading.Event | None = None,
-                        audio: bytes = b"", follow_up: bool = False) -> Iterator[dict[str, Any]]:
+                        audio: bytes = b"", follow_up: bool = False, continues: str = "") -> Iterator[dict[str, Any]]:
+        """One turn through the brain, recorded in the Chat tab as it goes. ``continues``: the turn this one goes on
+        with (the stream heard more of it, decision 40), whose message it revises rather than adds to."""
         if not follow_up:  # a follow-up keeps Qwen awake only if it turns out to be for Qwen
             self.lifecycle.touch()
+        if self.grow.touch():  # a new conversation: what was asked for the last one alone has ended
+            self.apply_voice()
+        kind = "phone" if device else "spoken" if spoken else "typed"
+        mine = reply = 0
+        if continues and self.chat.revise(self.chat.last("you"), text):
+            mine = self.chat.last("you")
+        elif not follow_up:  # a follow-up appears once Qwen answers it: it may not have been for Qwen at all
+            mine = self.chat.add("you", text, kind)
         silent = False
         for event in self.brain.converse_stream(text, spoken=spoken, device=device, recognized_ms=recognized_ms,
                                                 cancel=cancel, audio=audio, follow_up=follow_up):
             silent = silent or event["type"] == "silent"
+            said = event.get("text") if event["type"] == "say" else event.get("say") if event["type"] == "reply" else ""
+            if said and not (cancel is not None and cancel.is_set()):
+                if not mine:
+                    mine = self.chat.add("you", text, kind)
+                if reply:
+                    self.chat.extend(reply, str(said))
+                else:
+                    reply = self.chat.add("qwen", str(said))
             yield event
         if not silent:
             self.lifecycle.touch()
+
+    def _chat_update(self, event: Event) -> None:
+        """An announcement, as Qwen says or shows it: in the Chat tab too."""
+        self.chat.add("qwen", event.show or event.say, "update")
+
+    def _trail_update(self, event: Event) -> None:
+        """A project's announcement (a milestone, a question, an approval) on the workspace window's trail too."""
+        if event.kind != "listen":
+            self.trail.add("note", event.show or event.say)
+
+    def open_desktop(self, target: str, *, view_only: bool = True) -> dict[str, Any]:
+        """The workbench's desktop for the workspace window: the VM running (its desktop and noVNC come up with it;
+        NOCA's services and Colima aren't needed to watch, so a cold start stays within the app's wait), the tunnel to
+        it open, and the link that shows it. Raises TargetError or DesktopError saying why not."""
+        vm = self.targets.workbench(target)
+        self.targets.boot(vm)
+        return self.desktop.open(vm, view_only=view_only)
 
     # Who Qwen answers (decision 28) -----------------------------------------------------------------------------
     @property
@@ -270,11 +344,14 @@ class Core:
         return f"Resting for {minutes:g} minutes; your name wakes me. Say a few words, at most."
 
     def interrupted(self) -> None:
-        """The owner cut Qwen off: noted for the daily review, where it suggests shorter answers."""
+        """The owner cut Qwen off: noted for the daily review, and a cue for Grow, both toward briefer answers."""
         try:
             self.journal.note("the owner cut this reply short")
         except OSError:
             pass
+        persona = self.persona()
+        if persona.grow:
+            self._learned(self.grow.observe(persona.slug, [Signal("length", -1, 1.0, "cut_off")], base=persona.traits))
 
     def resting(self) -> bool:
         return time.monotonic() < self.resting_until
@@ -291,6 +368,10 @@ class Core:
 
     def turn_finished(self, pcm16: bytes) -> bool | None:
         return self.smart_turn.finished(pcm16) if self.smart_turn is not None else None
+
+    def turn_probability(self, pcm16: bytes) -> float | None:
+        """How likely Smart Turn thinks the owner has finished; the stream decides how sure is sure enough."""
+        return self.smart_turn.probability(pcm16) if self.smart_turn is not None else None
 
     def voice_check(self, audio: bytes) -> tuple[bool, str]:
         """Whether a spoken approval may count: always when voice ID isn't set up, else only in your voice."""
@@ -315,6 +396,8 @@ class Core:
         except Exception:
             log.exception("Speaking a sentence failed")
             return None
+        if audio and abs(self._volume - 1.0) > 1e-3:  # the volume slider (decision 39)
+            audio = traits.louder(audio, self._volume)
         if audio:
             now = time.monotonic()
             self._speaking_until = max(self._speaking_until, now) + self.seconds_of(audio)
@@ -341,17 +424,149 @@ class Core:
             persona = self.personas.get(slug)
         except PersonaError:
             persona = self.personas.list()[0]
+        values = self.talk_values(persona)
+        self._volume = traits.gain(values)
         if self.speaker is not None:
             clip = persona.clip_path(self.home)
             self.speaker.use(voice=persona.voice.builtin, recording=clip if clip and clip.exists() else None,
-                             transcript=persona.voice.transcript,
-                             speed=max(0.6, min(1.6, persona.voice.speed * self.style.speed())))
+                             transcript=persona.voice.transcript, speed=self.speed_of(persona, values))
         changed = bool(self._persona_name) and persona.name != self._persona_name
         self._persona_name = persona.name
         if changed:  # the last few exchanges were in the old persona's manner, and the brain would carry it on
             self.brain.forget_conversation()
         if save and persona.slug != self.settings.persona:
             self.settings = settings_module.update(self.home, {"persona": persona.slug})
+
+    def persona(self) -> Persona:
+        """The persona in use (the first there is, if the one in qwen.yaml is gone)."""
+        try:
+            return self.personas.get(self.settings.persona)
+        except PersonaError:
+            return self.personas.list()[0]
+
+    def apply_voice(self) -> None:
+        """The active persona's voice again, with its settings as they are now (a slider moved, Grow learned)."""
+        self.use_persona(self.settings.persona, save=False)
+
+    # How Qwen talks (decision 39) ------------------------------------------------------------------------------
+    def talk_values(self, persona: Persona | None = None) -> dict[str, float]:
+        """A persona's settings now: where the owner put its sliders, what Grow learned, and this conversation's."""
+        persona = persona or self.persona()
+        return traits.combine(persona.traits, self.grow.learned(persona.slug), self.grow.session(persona.slug))
+
+    def talk_lines(self) -> list[str]:
+        """The settings away from the middle, as lines for the brain; a rule against swearing outranks its slider."""
+        return traits.lines(self.talk_values(), swearing=not traits.forbids_swearing(self.rules.texts("conversation")))
+
+    @staticmethod
+    def speed_of(persona: Persona, values: dict[str, float]) -> float:
+        return max(0.6, min(1.6, persona.voice.speed * traits.speed_factor(values)))
+
+    def adjust_talk(self, word: str, count: int, lasting: bool) -> str:
+        """The owner asked to talk differently (the brain's adjust_style): what changed, for the brain to say."""
+        dimension, direction = traits.toward(word)
+        persona = self.persona()
+        end = dimension.pole(direction).label
+        if lasting:  # "from now on": the slider itself moves, as if by hand, from where it is now
+            now = self.talk_values(persona)[dimension.id]
+            target = traits.quantize(now + direction * count * traits.NOTCH)
+            if target == now:
+                return f"It's already all the way to {end}. Say so in a few words."
+            self.personas.set_traits(persona.slug, {dimension.id: target})
+            self.grow.replace(persona.slug, [dimension.id])
+            self.apply_voice()
+            return (f"Done, from now on: {dimension.title} is {traits.describe(dimension, target)}, set as if by hand. "
+                    "Say what changed in a few words.")
+        outcome, now = self.grow.ask(persona.slug, dimension.id, direction, count, base=persona.traits,
+                                     keep=persona.grow)
+        if outcome == "limit":
+            return f"It's already all the way to {end}. Say so in a few words."
+        self.apply_voice()
+        where = traits.describe(dimension, now)
+        if outcome == "kept":
+            return f"Done: {dimension.title} is {where}, and Grow keeps it. Say what changed in a few words."
+        return (f"Done for this conversation: {dimension.title} is {where}. Grow is off for {persona.name}, so it "
+                "lasts until the conversation ends unless the owner says it's from now on. Say what changed in a few "
+                "words.")
+
+    def observe_turn(self, said: str, *, spoken: bool = False, seconds: float | None = None,
+                     after_reply: bool = False, adjusted: set[str] | None = None) -> None:
+        """A turn the owner had with Qwen, for Grow to learn from, when the persona's Grow is on."""
+        persona = self.persona()
+        if not persona.grow:
+            return
+        names = {word for name in (persona.name, self.settings.name) for word in name.lower().split()}
+        cues = grow_signals(said, typed=not spoken, after_reply=after_reply, names=names)
+        if spoken:
+            pace = self.grow.rate(words_per_minute(said, seconds))
+            if pace is not None:
+                cues.append(pace)
+        self._learned(self.grow.observe(persona.slug, cues, base=persona.traits, skip=adjusted or ()))
+
+    def conversation_over(self) -> None:
+        """The conversation ended ("never mind", end_conversation, a break, dozing): what was asked for it alone
+        ends too."""
+        if self.grow.end_conversation():
+            self.apply_voice()
+
+    def review_nudge(self, steps: dict[str, int]) -> list[dict[str, Any]]:
+        """The daily review's steps, for the active persona, when its Grow is on."""
+        persona = self.persona()
+        if not persona.grow:
+            return []
+        return self._learned(self.grow.review(persona.slug, steps, base=persona.traits))
+
+    def persona_view(self, persona: Persona) -> dict[str, Any]:
+        """A persona as the Personas tab shows it: its file, with its settings now, Grow's changes, and their notes."""
+        data = persona.public(self.home)
+        data["effective"] = self.talk_values(persona)
+        data["changes"] = self.grow.changes(persona.slug)
+        data["notes"] = self.grow.notes(persona.slug)
+        return data
+
+    def set_traits(self, slug: str, values: dict[str, Any]) -> Persona:
+        """The owner moved sliders by hand: those win over what Grow learned for them."""
+        before = dict(self.personas.get(slug).traits)
+        persona = self.personas.set_traits(slug, values)
+        moved = [key for key, value in persona.traits.items() if value != before.get(key)]
+        if moved:
+            self.grow.replace(persona.slug, moved)
+        self._if_active(persona.slug)
+        return persona
+
+    def keep_changes(self, slug: str) -> Persona:
+        """What Grow learned becomes where the sliders are."""
+        persona = self.personas.get(slug)
+        added = self.grow.keep(persona.slug)
+        persona = self.personas.set_traits(persona.slug, traits.combine(persona.traits, added))
+        self._if_active(persona.slug)
+        return persona
+
+    def _learned(self, made: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if made:
+            self.apply_voice()
+        return made
+
+    def _if_active(self, slug: str) -> None:
+        if slug == self.persona().slug:
+            self.apply_voice()
+
+    def _carry_over_dials(self) -> None:
+        """The four dials of earlier versions (config/style.json) become changes to the active persona, once."""
+        old = self.home.config / "style.json"
+        if not old.exists():
+            return
+        raw = read_json(old, {})
+        dials = raw.get("dials") if isinstance(raw, dict) else None
+        learned = {key: int(value) for key, value in (dials or {}).items()
+                   if isinstance(value, (int, float)) and not isinstance(value, bool) and int(value)}
+        try:
+            if learned:
+                made = self.grow.migrate(self.persona().slug, learned)
+                log.info("Carried over %d setting(s) Qwen learned before this version.", len(made))
+            old.rename(old.with_name("style.json.migrated"))
+        except (OSError, PersonaError) as exc:
+            log.warning("Couldn't carry over what the old talking dials learned: %s", exc)
 
     # Workspaces -------------------------------------------------------------------------------------------------
     def workspace_for(self, project: Project) -> Workspace:
@@ -360,7 +575,8 @@ class Core:
             self._equip(self.settings.noca.workbench_vm, project)
         transport = LiteTransport(self.noca, self.settings.noca.workbench_sandbox)
         return Workspace(transport, f"{self.vm_home(transport)}/qwen/{project.slug}",
-                         command_timeout=self.settings.work.command_timeout)
+                         command_timeout=self.settings.work.command_timeout,
+                         trail=self.trail.recorder(project.title))
 
     def _equip(self, vm: str, project: Project) -> None:
         """The coding tools, before the first project of a workbench that hasn't got them (the installer usually
@@ -380,7 +596,8 @@ class Core:
         if self.settings.noca.mac_target:  # NOCA's launchd jobs on the Mac end at logout and restart
             self.targets.ready(self.settings.noca.mac_target, vm=False)
         return Workspace(LiteTransport(self.noca, self.settings.noca.mac_sandbox), project.delivered_to,
-                         command_timeout=self.settings.work.command_timeout)
+                         command_timeout=self.settings.work.command_timeout,
+                         trail=self.trail.recorder(f"{project.title} (on your Mac)"))
 
     def vm_home(self, transport: LiteTransport) -> str:
         known = self.targets.state.get("vm_home")
@@ -436,7 +653,11 @@ class Core:
             for engine in (self.transcriber, self.speaker):
                 if engine is not None:
                     engine.start()
-        if state in ("dozing", "asleep") and self.runner.current() is None:  # a quiet moment: review the day
+        if state in ("dozing", "asleep"):
+            self.conversation_over()
+        # A quiet moment: review the day. (``current`` is a property: calling it raised here on every doze, so the
+        # review never ran, and falling asleep never unloaded the voices or forgot the conversation.)
+        if state in ("dozing", "asleep") and self.runner.current is None:
             threading.Thread(target=self._review_memory, name="memory-review", daemon=True).start()
         if state == "asleep":
             self.brain.forget_conversation()

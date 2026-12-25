@@ -169,7 +169,7 @@ class FakeWorkspace:
         self.commands: dict[str, tuple[int, str]] = {}
         self.ran: list[str] = []
 
-    def run(self, command: str, *, cwd: str | None = None, timeout: int = 600) -> tuple[int, str]:
+    def run(self, command: str, *, cwd: str | None = None, timeout: int = 600, quiet: bool = False) -> tuple[int, str]:
         self.ran.append(command)
         for prefix, result in self.commands.items():
             if command.startswith(prefix):
@@ -216,6 +216,7 @@ class Workbench:
         self.seen: list[list[str]] = []
         self.played: list[str] = []  # files afplay was asked to play
         self.tools_missing: list[str] = []  # coding tools the workbench lacks
+        self.builds_failing: list[str] = []  # languages whose small project doesn't build or test there
 
     def local(self, text: str) -> str:
         """The VM's /tmp paths (Qwen's are all /tmp/qwen-...) in a command or path, as their local folder."""
@@ -225,6 +226,11 @@ class Workbench:
         if "echo tools-checked" in body["command"]:  # the coding tools: as installed, less any a test takes away
             output = "".join(f"missing-{tool}\n" for tool in self.tools_missing) + "tools-checked\n"
             return {"success": True, "output": output, "error": "", "return_code": 0}
+        if "echo builds-checked" in body["command"]:  # a small project in each language, as the workbench builds them
+            languages = ("python", "node", "go", "rust", "java", "docker")
+            output = "".join(f"{name}-ok\n" for name in languages if name not in self.builds_failing)
+            return {"success": True, "output": output + "node-version v26.4.1\nbuilds-checked\n", "error": "",
+                    "return_code": 0}
         done = self.shell(["bash", "-c", self.local(body["command"])], cwd=self.local(body["working_directory"]))
         return {"success": done.returncode == 0, "output": done.stdout, "error": done.stderr,
                 "return_code": done.returncode}
