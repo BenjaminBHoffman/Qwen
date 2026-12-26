@@ -6,6 +6,11 @@ know asks a neural guesser, which reads spelling the English way: so "Qwen" came
 from its model cache when it starts, so Qwen adds its entries to that file: Qwen's own name, its respelling, and the
 owner's ``voice.pronounce`` entries written as "Word=/phonemes/".
 
+Found live (December 2026): on the owner's Mac the dictionaries were there but held no entry for "qwen" after Qwen had
+started, so the edit didn't stay (speech-swift may restore a file it downloaded, or the write failed). Qwen's spoken
+spelling ("Quen", voice/pronounce.py) doesn't depend on it, and ``qwenbot voice name`` proves a spelling in Qwen's own
+voice; the dictionary is a bonus when it takes.
+
 Guarantees: only files in speech-swift's cache that are English pronunciation dictionaries (a JSON object from
 lowercase words, with "hello" and "world" in it) are touched; only the given entries are added or updated, in the
 file's own shape (phonemes, or phonemes by part of speech); every write is atomic. A model downloaded again simply
@@ -24,7 +29,7 @@ from ..util.fsutil import write_atomic
 log = logging.getLogger(__name__)
 
 CACHE = Path.home() / "Library" / "Caches" / "qwen3-speech"
-NAME = {"qwen": "kwˈɛn", "kwen": "kwˈɛn"}  # one syllable, rhyming with "when"
+NAME = {"qwen": "kwˈɛn", "kwen": "kwˈɛn", "quen": "kwˈɛn"}  # one syllable, rhyming with "when"
 OTHER_LANGUAGES = ("_de", "-de", "german", "_fr", "_es", "_it", "_ja", "_zh", "_pt", "_hi", "dict_de")
 
 

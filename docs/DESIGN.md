@@ -293,6 +293,14 @@ containment, and the app is new. Ported modules keep their original comments, in
     20 seconds, and "owen" joins `voice.name_sounds_like`, unless it's an ordinary word. The self-test says the name
     in Qwen's voice, has it recognized, and shows how it was spelled and whether that counts.
 
+    Found live afterwards (December 2026): the dictionaries were on the owner's Mac but held no "qwen" after Qwen
+    started (the edit didn't stay), and the voice said "Ken-wen", which recognition heard as "Kenwen": its guesser
+    read the respelling "Kwen" as two syllables. The spoken spelling is now "Quen" ("qu" is how English spells /kw/),
+    which doesn't need the dictionary; `qwenbot voice name` says a few spellings in Qwen's voice, hears each back
+    through the recognizer, and keeps the first heard as its name in voice.pronounce; and an entry of the owner's for a
+    word now replaces Qwen's own (Qwen's used to run first and change "Qwen" before the owner's could find it). The
+    self-test's dictionary line is a note; the line that matters is the name heard back.
+
 38. **qwen.yaml keeps up with each version** (settings.py `sync`, personas.py `sync`). Found live (December 2026):
     `voice.sensitivity` was nowhere in the owner's qwen.yaml, because the file was written only when a setting
     changed, so settings added by an update never appeared in it (they still took their defaults). The installer
@@ -369,6 +377,9 @@ containment, and the app is new. Ported modules keep their original comments, in
     owner's words are added only once Qwen answers; a turn continued after it ended (decision 40) is one message. The
     summary carries the transcript's version, so the app fetches it only when it changed, and at once while the tab
     is open. The daily review's journal (decision 31) is separate and unchanged: it keeps turns on disk for 30 days.
+    Typing to Qwen moved here from the Home tab, in a box pinned under the transcript; a typed request goes through
+    the stream when it's up, else through `/api/say`, which now goes through the core's turn too (it used to call
+    the brain directly, so such a turn, and the phone page's, never reached the transcript).
 
 42. **The panel stays on its screen** (QwenApp.swift, Corner.swift). Found live (December 2026): opening the panel at
     a bottom corner sometimes left the orb below the screen. The hosting view passed SwiftUI's sizes to the window, so
@@ -394,7 +405,18 @@ containment, and the app is new. Ported modules keep their original comments, in
     commands run through NOCA's terminal service, which draws nothing on the desktop; like the chat, it's held in
     memory for the session only. Open in browser remains, without the password. Found while building it: the core
     called the runner's `current` property as a function, so every doze raised; the daily review never ran, and
-    falling asleep never unloaded the voices or forgot the conversation.
+    falling asleep never unloaded the voices or forgot the conversation. Found live afterwards: the tunnel was given
+    only noca's own setting (DOCKER_HOST) as its whole environment, so it stopped at once with "$HOME is not
+    defined"; it now gets the whole environment with noca's setting on top, as every command does (util/procs.py).
+    Found live next: "connect: no route to host" to the workbench's address. Since macOS 15, a program an app starts
+    may connect to the local network only once the app is allowed under Privacy & Security > Local Network, and macOS
+    asks only when the app itself connects through the Network framework; the core and the tunnel are Qwen.app's
+    children, and Qwen.app had never asked, so the tunnel was refused without a question (it worked at setup, from
+    Terminal). It's not NOCA's doing, and removing NOCA wouldn't help: anything Qwen starts that reaches the VM's
+    address, multipass exec included, is held to the same rule. Now the app declares NSLocalNetworkUsageDescription,
+    asks the core to boot the workbench and say where it is, and connects there itself first (LocalNetwork.swift), so
+    macOS asks once and the tunnel gets through; a refusal says where to allow Qwen. The same error from a VM that
+    Multipass has moved (NOCA keeps the address it had when made) is told apart by comparing the two.
 
 44. **The workbench's coding tools, version 2** (noca/targets.py, Install.command, selftest.py). Ubuntu 24.04's packages
     left Node at 18, past its end of life, and Rust at 1.75, too old for many current crates. Node.js (the newest LTS)
@@ -406,4 +428,7 @@ containment, and the app is new. Ported modules keep their original comments, in
     running process keeps the groups it began with, so Docker needed sudo until the VM restarted). The marker is
     toolchain-2, so every workbench is equipped again, before its next project or at the next install. `qwenbot
     selftest` builds and tests a small project in Python, Node, Go, Rust, and Java in the workbench, as the coder
-    would, and uses Docker without sudo.
+    would, and uses Docker without sudo. Found live: the tools were there, yet Docker failed for the coder, and
+    `qwenbot noca equip` said "already there" and did nothing. Every equip now also checks, as root in the VM, that
+    Docker runs, that the coder is in its group, and that none of NOCA's services (ports 8000 to 8002) began before
+    the coder joined it; if one did, it starts them again. The self-test shows Docker's own words when it fails.

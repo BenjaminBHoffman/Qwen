@@ -52,9 +52,9 @@ memory (it works with less, slowly); about 90 GB free.
 - **Looking things up**: ask for the weather, a score ("how are the Eagles doing?"), the news, or anything current;
   Qwen searches the web, reads pages (Obscura renders ones drawn by JavaScript), and answers from what it found.
 - **The panel**: drag it to any corner; the chevron opens the tabs.
-  - **Home**: type to Qwen, approve or decline what's waiting, answer questions, follow projects and models.
-  - **Chat**: everything you and Qwen said, as it's said, for this session only: the last 200 messages, held in
-  memory and gone when Qwen quits. Clear empties it.
+  - **Home**: approve or decline what's waiting, answer questions, follow projects and models.
+  - **Chat**: type to Qwen here, and see everything you and Qwen said, as it's said, for this session only: the last
+  200 messages, held in memory and gone when Qwen quits. Clear empties it.
   - **Personas**: each has its own character, voice, and speaking speed; switching changes all three. Under the list,
   Customize sets how each one talks, on sliders between two ways of talking (Polite to Bold, Formal to Informal,
   Brief to Thorough, Slower to Faster, and more), plus its accent and a female or male voice. With Grow on, Qwen
@@ -81,7 +81,8 @@ memory (it works with less, slowly); about 90 GB free.
 
 In Terminal, the command is `qwenbot` (not `qwen`, which Alibaba's Qwen Code already uses): `qwenbot doctor`
 checks everything is in place; `qwenbot selftest` (with the app open) uses each part once, end to end, and says
-what to fix; `qwenbot say "..."` and `qwenbot project "title" "brief"` work without talking; `qwenbot wakeword
+what to fix; `qwenbot say "..."` and `qwenbot project "title" "brief"` work without talking;
+`qwenbot voice name` tunes how Qwen says its own name; `qwenbot wakeword
 train` retrains the wake phrase if you change it in `~/qwen-home/config/qwen.yaml`.
 
 ## How it fits together

@@ -108,6 +108,17 @@ npx -y playwright@latest install-deps chromium >/dev/null 2>&1 || echo "note: th
 
 mkdir -p "$(dirname "$mark")" && date -u > "$mark"
 echo installed""".replace("@MARK@", TOOLCHAIN_MARK).replace("@TOOLS@", TOOLCHAIN).replace("@USER@", CODER)
+# Run after every equip, installed or not: Docker running, the coder in its group, and "stale" when one of NOCA's
+# services (ports 8000-8002) began before the coder joined the group. Found live: the tools were there, yet Docker
+# failed for the coder; a running process keeps the groups it began with, so those services must start again.
+REPAIR = r"""systemctl is-active --quiet docker || { systemctl enable --now docker >/dev/null 2>&1 && echo started; }
+id -nG @USER@ | tr ' ' '\n' | grep -qx docker || { usermod -aG docker @USER@ && echo stale; }
+gid="$(getent group docker | cut -d: -f3)"
+for port in 8000 8001 8002; do
+  pid="$(ss -ltnpH "sport = :$port" 2>/dev/null | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)"
+  if [ -n "$gid" ] && [ -n "$pid" ] && ! grep '^Groups:' "/proc/$pid/status" | grep -qw "$gid"; then echo stale; fi
+done
+echo checked""".replace("@USER@", CODER)
 
 
 class TargetError(RuntimeError):
@@ -147,9 +158,10 @@ class Targets:
             info = (json.loads(done.out).get("info") or {}).get(name) or {}
         except ValueError:
             return {"state": "unknown", "problem": "Multipass's answer couldn't be read."}
+        addresses = [str(ip) for ip in info.get("ipv4") or [] if ip]
         return {"state": str(info.get("state") or "unknown").lower(), "cpus": info.get("cpu_count"),
                 "release": info.get("image_release") or info.get("release") or "",
-                "mounts": info.get("mounts") or {}}
+                "mounts": info.get("mounts") or {}, "address": addresses[0] if addresses else ""}
 
     def list(self) -> list[dict[str, Any]]:
         settings = self._settings()
@@ -205,12 +217,16 @@ class Targets:
         done = self.multipass("exec", name, "--", "sudo", "bash", "-c", EQUIP, timeout=2400)
         if not done.ok:
             raise TargetError(f"The workbench's coding tools didn't install: {done.last_line()}")
-        if "already" in done.out.split():
-            return "already there"
-        restarted = self.noca.call("vm", "services", "restart", name, timeout=600, check=False)
-        if not restarted.ok:
-            log.warning("NOCA's services on %s didn't restart after the tools went in (%s); Docker needs sudo until "
-                        "they do.", name, restarted.last_line())
+        installed = "already" not in done.out.split()
+        repair = self.multipass("exec", name, "--", "sudo", "bash", "-c", REPAIR, timeout=120)
+        stale = repair.ok and "stale" in repair.out.split()
+        if installed or stale:
+            restarted = self.noca.call("vm", "services", "restart", name, timeout=600, check=False)
+            if not restarted.ok:
+                log.warning("NOCA's services on %s didn't restart (%s); Docker needs sudo until they do.", name,
+                            restarted.last_line())
+        if not installed:
+            return "already there; Docker set right for the coder" if stale else "already there"
         return "installed"
 
     # Ready ------------------------------------------------------------------------------------------------------

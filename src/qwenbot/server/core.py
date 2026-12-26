@@ -155,7 +155,8 @@ class Core:
         self.targets = Targets(lambda: self.settings, self.home.noca_state, noca=self.noca)
         # The workspace window (decision 43): the workbench's desktop through a tunnel the core keeps open, and the
         # trail of what Qwen runs and writes there, in memory for this session only.
-        self.desktop = Desktop(self.noca, self.home.logs, port=lambda: self.settings.noca.desktop_port)
+        self.desktop = Desktop(self.noca, self.home.logs, port=lambda: self.settings.noca.desktop_port,
+                               address=lambda vm: str(self.targets.vm_info(vm).get("address") or ""))
         self.trail = Trail()
         self.events.listeners.append(self._trail_update)
         work = self.settings.work
@@ -264,6 +265,11 @@ class Core:
             yield event
         if not silent:
             self.lifecycle.touch()
+
+    def reply(self, text: str, **options: Any) -> str:
+        """A whole reply as text, for a typed request (the app without its stream, ``qwenbot say``) or the phone's page:
+        through ``converse_stream``, so it's in the Chat tab and keeps Qwen awake like any other turn."""
+        return " ".join(e["text"] for e in self.converse_stream(text, **options) if e["type"] == "say")
 
     def _chat_update(self, event: Event) -> None:
         """An announcement, as Qwen says or shows it: in the Chat tab too."""

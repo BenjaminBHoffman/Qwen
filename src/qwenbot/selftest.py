@@ -79,7 +79,7 @@ echo "node-version $(node --version 2>/dev/null)"
   printf 'public class Sum {\n  public static void main(String[] a) {\n' > Sum.java &&
   printf '    if (1 + 1 != 2) System.exit(1);\n  }\n}\n' >> Sum.java &&
   java Sum.java >/dev/null ) && echo java-ok
-docker info >/dev/null 2>&1 && echo docker-ok
+docker info >/dev/null 2>docker.err && echo docker-ok || echo "docker-said $(head -c 160 docker.err | tr '\n' ' ')"
 cd .. && rm -rf builds
 echo builds-checked"""
 APP_LINE = "This is Qwen's self-test, speaking through the app."
@@ -347,14 +347,13 @@ class SelfTest:
         """How the voice says "Qwen" (its dictionary, voice/lexicon.py), and how recognition hears it said."""
         found = lexicon.dictionaries(self.speech_cache)
         taught = [path for path in found if "qwen" in json.loads(path.read_text(encoding="utf-8"))]
-        if not found:
-            self.add("Saying its own name", False, "speech-swift's dictionary isn't downloaded yet, so the voice "
-                     "reads the respelling Kwen", fix="Reopen Qwen once it has spoken: the core adds the name then.",
-                     optional=True)
-        else:
-            self.add("Saying its own name", bool(taught), "in speech-swift's dictionary, as one syllable (kwen)"
-                     if taught else "not in speech-swift's dictionary yet", fix="Quit and reopen Qwen: the core adds "
-                     "it as it starts.")
+        if taught:
+            self.add("Saying its own name", True, "in speech-swift's dictionary, as one syllable (kwen)")
+        else:  # the spoken spelling carries it (voice/lexicon.py): what matters is the next check, heard back
+            self.add("Saying its own name", False, "not in speech-swift's dictionary, so the voice says its spoken "
+                     "spelling instead" if found else "speech-swift's dictionary isn't downloaded yet, so the voice "
+                     "says its spoken spelling", fix="Nothing, if the next line is ok; otherwise run `qwenbot voice "
+                     "name`.", optional=True)
         name = "Hearing its own name (said in Qwen's voice)"
         sample = self._core("GET", f"/api/personas/{quote(slug)}/preview?text={quote(NAME_LINE)}", timeout=180)
         answer = None if sample is None or sample.status != 200 else self._core(
@@ -370,8 +369,8 @@ class SelfTest:
                      optional=True)
             return
         self.add(name, counts, f'recognition heard "{heard[:60]}", which ' + ("counts as its name" if counts else
-                 "doesn't count as its name"), fix='Say "Hey Qwen" again right after a miss: Qwen learns how '
-                 "recognition spells it. Or add the spelling to voice.name_sounds_like in qwen.yaml.")
+                 "doesn't count as its name"), fix="Run `qwenbot voice name`: it tries spellings in Qwen's voice and "
+                 "keeps the one heard as its name. Then quit and reopen Qwen, and run this again.")
 
     def app_voice(self) -> None:
         """The core sends the app a sentence, as it does every reply; the app's log says whether it played."""
@@ -423,8 +422,11 @@ class SelfTest:
                      "ordinary pages are read without it.", optional=True)
             return
         done = self._run([obscura, "fetch", "https://example.com", "--dump", "text", "--quiet"], timeout=60)
-        self.add("Pages drawn by JavaScript (Obscura)", done.ok and "Example Domain" in done.out,
-                 "rendered a test page" if done.ok and "Example Domain" in done.out else done.last_line() or
+        page = done.out.lower()  # example.com's own words; its page has changed over the years
+        rendered = done.ok and any(words in page for words in ("example domain", "documentation examples",
+                                                                  "learn more"))
+        self.add("Pages drawn by JavaScript (Obscura)", rendered,
+                 "rendered a test page" if rendered else done.last_line() or
                  "no page came back", fix="Paste this into the chat; ordinary pages are read without it.",
                  optional=True)
 
@@ -535,8 +537,11 @@ class SelfTest:
         node = next((line.split()[1] for line in output.splitlines()
                      if line.startswith("node-version ") and len(line.split()) > 1), "")
         names = [f"Node {node}" if label == "Node" and node else label for label in BUILDS.values()]
+        docker = next((line[len("docker-said "):].strip() for line in output.splitlines()
+                       if line.startswith("docker-said ")), "")
         detail = (", ".join(names[:-1]) + f", and {names[-1]} each built and tested a small project" if not failing
-                  else ", ".join(failing) + " didn't build or test")
+                  else ", ".join(failing) + " didn't build or test" + (f" (Docker said: {docker[:120]})"
+                                                                         if "Docker" in failing and docker else ""))
         self.add(name, not failing, detail, fix="Run `qwenbot noca equip`, which installs what's missing, then this "
                                                 "again.")
 

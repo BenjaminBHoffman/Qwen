@@ -20,6 +20,7 @@ struct PanelView: View {
 /// The panel while it's open: the orb stays where it was, in its corner, and the tabs open away from it.
 struct ExpandedPanel: View {
     @ObservedObject var model: AppModel
+    @StateObject private var chatForm = ChatForm()  // not @State: see PersonaForm in PersonasView.swift
 
     private var atBottom: Bool { model.corner == .bottomLeft || model.corner == .bottomRight }
 
@@ -50,6 +51,9 @@ struct ExpandedPanel: View {
                 .onChange(of: model.tab) { _, tab in model.refresh(tab) }
                 .onChange(of: model.chat?.version) { _, _ in follow(scroller) }  // the newest message in view
                 .onChange(of: model.heard) { _, _ in follow(scroller) }
+            }
+            if model.tab == .chat {  // under the transcript, staying put while it scrolls
+                ChatInput(model: model, form: chatForm)
             }
             if !model.problem.isEmpty {
                 ProblemLine(text: model.problem)
@@ -207,13 +211,6 @@ struct HomeView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                TextField("Type to Qwen", text: $form.typed)
-                    .hudField()
-                    .onSubmit { model.send(form.typed); form.typed = "" }
-                Button("Send") { model.send(form.typed); form.typed = "" }
-                    .disabled(form.typed.trimmingCharacters(in: .whitespaces).isEmpty)
-            }
             if let summary = model.summary {
                 ForEach(summary.approvals) { approval in
                     Card(tint: Theme.gold) {
@@ -262,10 +259,9 @@ struct HomeView: View {
     }
 }
 
-/// What's typed in the Home tab: a message, and answers to projects' questions (an object, not `@State`: see
-/// PersonaForm in PersonasView.swift).
+/// What's typed in the Home tab: answers to projects' questions (an object, not `@State`: see PersonaForm in
+/// PersonasView.swift). Messages to Qwen are typed in the Chat tab (ChatInput).
 final class HomeForm: ObservableObject {
-    @Published var typed = ""
     @Published var answers: [String: String] = [:]
 }
 

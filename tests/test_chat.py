@@ -116,6 +116,14 @@ class ApiTests(TempHome):
     def get(self, path):
         return net.request("GET", self.base + path, timeout=5, headers={"X-Qwen-Token": self.token}).json()
 
+    def test_typing_without_the_stream_is_a_typed_turn_in_the_transcript(self):
+        reply = net.post_json(self.base + "/api/say", {"text": "Qwen, what's up?"}, timeout=5,
+                              headers={"X-Qwen-Token": self.token}).json()
+        self.assertEqual(reply, {"reply": "Hi there."})
+        chat = self.get("/api/chat")["messages"]
+        self.assertEqual([(m["who"], m["kind"], m["text"]) for m in chat],
+                         [("you", "typed", "Qwen, what's up?"), ("qwen", "spoken", "Hi there.")])
+
     def test_the_tab_reads_the_transcript_and_the_summary_says_when_it_changed(self):
         before = self.get("/api/summary")["chat_version"]
         list(self.c.converse_stream("Qwen, hello", spoken=True))

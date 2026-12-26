@@ -12,7 +12,7 @@ What changes:
 - units, symbols, and abbreviations spoken ("mph", "&", "vs."); links become "a link"; emoji are dropped;
 - contractions in forms the dictionary has: a same-sounding word where there is one ("it's" as "its", "you'll" as
   "yule"), the full words where not ("I'm" as "I am", "don't" as "do not");
-- pronunciations: the owner's (voice.pronounce, "Word=Respelling") and Qwen's own name, "Kwen".
+- pronunciations: the owner's (voice.pronounce, "Word=Respelling") and Qwen's own name, "Quen".
 """
 
 from __future__ import annotations
@@ -20,7 +20,33 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable
 
-PRONOUNCE = ("Qwen=Kwen",)
+# "Quen", not "Kwen": the voice's guesser read "Kwen" as "Ken-wen" (found live, December 2026), while "qu" is how
+# English spells /kw/ (queen, quest). `qwenbot voice name` tries spellings in Qwen's voice and keeps the one heard as
+# its name.
+PRONOUNCE = ("Qwen=Quen",)
+NAME_SPELLINGS = ("Quen", "Kwen", "Quenn", "Kwenn", "Kwehn")
+
+
+def choose_spelling(hear, counts) -> tuple[str | None, list[tuple[str, str, bool]]]:
+    """The first of NAME_SPELLINGS that, said in Qwen's voice, recognition hears as its name: ``hear(spelling)`` is what
+    the recognizer heard ("" when nothing came back, None when Qwen's core isn't running) and ``counts(text)`` whether
+    that's its name. Returns the spelling (or None) and what each one tried was heard as."""
+    tried: list[tuple[str, str, bool]] = []
+    for spelling in NAME_SPELLINGS:
+        heard = hear(spelling)
+        if heard is None:
+            return None, tried
+        named = bool(heard) and bool(counts(heard))
+        tried.append((spelling, heard, named))
+        if named:
+            return spelling, tried
+    return None, tried
+
+
+def with_spelling(pronounce: list[str], spelling: str) -> list[str]:
+    """voice.pronounce with Qwen's name said as ``spelling``, every other entry kept."""
+    return [*(entry for entry in pronounce if str(entry).partition("=")[0].strip().lower() != "qwen"),
+            f"Qwen={spelling}"]
 ONES = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
         "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen")
 TENS = ("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
@@ -103,10 +129,12 @@ class Pronouncer:
 
     def _names(self, text: str) -> str:
         owners = list(self._pronunciations())
-        exact = {str(entry).partition("=")[0].strip().lower() for entry in owners
-                 if str(entry).partition("=")[2].strip().startswith("/")}
-        defaults = [entry for entry in PRONOUNCE if entry.partition("=")[0].strip().lower() not in exact]
-        for entry in (*defaults, *owners):  # the owner's exact phonemes for a word replace Qwen's respelling of it
+        # Any entry of the owner's for a word (a respelling, or exact phonemes) replaces Qwen's own for it. Found by a
+        # check: Qwen's ran first and changed "Qwen" before the owner's "Qwen=..." could find it, so it never applied.
+        owned = {str(entry).partition("=")[0].strip().lower() for entry in owners
+                 if str(entry).partition("=")[2].strip()}
+        defaults = [entry for entry in PRONOUNCE if entry.partition("=")[0].strip().lower() not in owned]
+        for entry in (*defaults, *owners):
             word, _, respelling = str(entry).partition("=")
             word, respelling = word.strip(), respelling.strip()
             if respelling.startswith("/"):  # exact phonemes: the voice's dictionary has those (voice/lexicon.py)

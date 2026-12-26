@@ -24,6 +24,8 @@
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Qwen listens for its wake phrase and for what you say to it. What it hears stays on this Mac.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Qwen connects to its workbench, the virtual machine on this Mac where it builds your projects, to show you its desktop and to do its work there.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>

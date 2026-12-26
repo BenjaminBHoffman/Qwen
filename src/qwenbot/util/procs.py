@@ -34,10 +34,16 @@ def which(name: str, environ: Mapping[str, str] = os.environ) -> str | None:
     return shutil.which(name, path=environ.get("PATH")) or shutil.which(name, path=SEARCH_PATH)
 
 
+def environment(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """This process's environment with ``env`` on top, and the usual tool folders on PATH: what every command Qwen runs
+    is given (``env`` is a list of changes, such as noca's DOCKER_HOST, never a whole environment)."""
+    return {**os.environ, "PATH": os.environ.get("PATH", "") + os.pathsep + SEARCH_PATH, **(env or {})}
+
+
 def run(args: Sequence[str], *, timeout: float = 120, stdin: str | None = None,
         env: Mapping[str, str] | None = None, cwd: str | Path | None = None) -> Done:
     """Run ``args`` to completion. A missing program or a timeout is a ``Done`` with code 127 or 124, never a raise."""
-    merged = {**os.environ, "PATH": os.environ.get("PATH", "") + os.pathsep + SEARCH_PATH, **(env or {})}
+    merged = environment(env)
     try:
         finished = subprocess.run(list(args), input=stdin, capture_output=True, text=True, timeout=timeout,
                                   env=merged, cwd=cwd, check=False)

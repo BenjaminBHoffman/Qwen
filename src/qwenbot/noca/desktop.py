@@ -6,7 +6,16 @@ Nothing starts that tunnel again: after the Mac restarts, the workbench is stopp
 the saved link points at nothing, which is the page that "can't be loaded". So Qwen runs the tunnel itself, with
 ``noca vm tunnel VM --local-port PORT`` (documented: it uses NOCA's stored SSH password and stays in the foreground),
 as the core's own child, on a port of Qwen's (``noca.desktop_port``, 47650). It starts when the desktop is asked for,
-again whenever it stops answering, and stops with the core or the workbench.
+again whenever it stops answering, and stops with the core or the workbench. It's given the whole environment, as
+every command is (util/procs.py): found live, the tunnel started with only noca's DOCKER_HOST failed at once with
+"$HOME is not defined", since NOCA keeps its credentials under ~/.noca.
+
+The tunnel connects to the VM's address on this Mac's local network, and since macOS 15 a program that an app starts
+may do that only once the owner has allowed the app under Privacy & Security > Local Network; refused, it fails with
+"no route to host", and macOS doesn't always ask (found live). So the app asks first, through the Network framework,
+which is what makes macOS show its question (Qwen.app's LocalNetwork.swift), and a refusal here says where to allow it.
+"No route to host" can also mean NOCA still has the VM at an address Multipass has since moved it from; that's told
+apart by comparing NOCA's address with the VM's own.
 
 noVNC asks for the VM's VNC password, which NOCA keeps (``noca vm credentials VM``). Qwen reads it there when it can,
 keeps it in memory only, and puts it in the link's fragment (``#password=...``), which noVNC reads inside the page and
@@ -29,6 +38,7 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 from ..util import net
+from ..util.procs import environment
 from .cli import Noca, NocaError
 
 log = logging.getLogger(__name__)
@@ -94,7 +104,9 @@ class Desktop:
 
     def __init__(self, noca: Noca, logs: Path, *, port: Callable[[], int] = lambda: PORT,
                  popen: Callable[..., Any] = subprocess.Popen, answers: Callable[[str], bool] = _answers,
-                 clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> None:
+                 clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
+                 address: Callable[[str], str] = lambda vm: "") -> None:
+        self._address = address  # the VM's address now, from Multipass, to tell a moved VM from a refusal
         self.noca, self.logs = noca, Path(logs)
         self._port, self._popen, self._answers = port, popen, answers
         self._clock, self._sleep = clock, sleep
@@ -139,10 +151,13 @@ class Desktop:
         self.stop()
         self.logs.mkdir(parents=True, exist_ok=True)
         logged = self.logs / "desktop-tunnel.log"
+        marker = f"--- the tunnel to {vm}, started {time.strftime('%Y-%m-%d %H:%M:%S')}"
         with logged.open("ab") as output:
+            output.write(f"{marker}\n".encode())
+            output.flush()
             self._child = self._popen([self.noca.binary, "vm", "tunnel", vm, "--local-port", str(self.port)],
                                       stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
-                                      env=self.noca.env, start_new_session=True)
+                                      env=environment(self.noca.env), start_new_session=True)
         self._vm = vm
         deadline = self._clock() + self.ready_seconds
         while self._clock() < deadline:
@@ -152,13 +167,31 @@ class Desktop:
             if self._child.poll() is not None:
                 break
             self._sleep(0.25)
-        lines = [line.strip() for line in logged.read_text(errors="replace").splitlines() if line.strip()]
+        written = logged.read_text(errors="replace").split(marker)[-1]  # only this attempt's lines
+        lines = [line.strip() for line in written.splitlines() if line.strip()]
         self.stop()
         why = lines[-1] if lines else "noca vm tunnel gave no answer"
-        hint = (f" Port {self.port} may be in use: set noca.desktop_port in qwen.yaml to a free one."
-                if "address already in use" in why.lower() or "bind" in why.lower() else "")
-        raise DesktopError(f"The workbench's desktop didn't open: {why[:300]}.{hint} The tunnel's log is "
-                           f"{logged}.")
+        raise DesktopError(f"The workbench's desktop didn't open: {why[:300]}.{self._hint(vm, why)} The tunnel's log "
+                           f"is {logged}.")
+
+    def _hint(self, vm: str, why: str) -> str:
+        """What to do about the tunnel's error, where it's one Qwen knows."""
+        lowered = why.lower()
+        if "address already in use" in lowered or "bind" in lowered:
+            return f" Port {self.port} may be in use: set noca.desktop_port in qwen.yaml to a free one."
+        if "no route to host" not in lowered:
+            return ""
+        tried = re.search(r"@?(\d{1,3}(?:\.\d{1,3}){3})", why)
+        try:
+            now = self._address(vm)
+        except Exception:
+            now = ""
+        if tried and now and tried.group(1) != now:
+            return (f" NOCA still has the workbench at {tried.group(1)}, but Multipass has it at {now} now; "
+                    "docs/HANDOFF.md says how to register it with NOCA again.")
+        return (" macOS is keeping Qwen off the local network, where its workbench is: allow Qwen in System "
+                "Settings > Privacy & Security > Local Network, then try again (after each new build of the app, "
+                "too).")
 
     def _password(self, vm: str) -> str:
         if self._passwords.get(vm):

@@ -52,6 +52,14 @@ fails, paste its output (and `qwenbot doctor`'s) into the chat.
       for a password. If it asks, `noca vm credentials <vm>` shows the password; paste what that command prints into
       the chat (with the password blanked out) so Qwen can read it next time. Watch keeps your mouse out; Use it lets
       you type in the VM.
+- [ ] The first View workspace: macOS asks whether Qwen may find devices on your local network; Allow. If it says
+      Qwen is kept off the local network, turn Qwen on in System Settings > Privacy & Security > Local Network (after
+      a new build of the app, macOS may ask again).
+- [ ] If it says NOCA still has the workbench at an old address: Multipass gave the VM a new one, and NOCA keeps the
+      address it had when made. Note what `noca vm credentials <vm>` shows (the SSH and VNC passwords), then run
+      `noca vm remove <vm>`, `noca vm add --kind multipass --name <vm> --instance <vm> --user ubuntu
+      --password-stdin` (with the SSH password piped in), and `noca sandbox link qwen-work <vm>` (NOCA's documented
+      commands). If the window then asks for a password, the VNC one you noted works.
 - [ ] After restarting the Mac, and after Stop and Start in the Devices tab, View workspace still works (the core opens
       the tunnel again; its log is `~/qwen-home/data/logs/desktop-tunnel.log`).
 - [ ] While a project builds, the window's trail shows each command, file, and checkpoint as it happens.
@@ -94,8 +102,10 @@ fails, paste its output (and `qwenbot doctor`'s) into the chat.
 - [ ] Spoken right: "Qwen", "what's up", "It's 44 degrees", "43 plus 50 is 93" (the text window keeps the digits).
 - [ ] After an update, qwen.yaml lists the new settings (the installer's "Bringing qwen.yaml up to date" step
       says which), with your values kept; `qwenbot settings sync` does it on demand.
-- [ ] "Qwen" is one syllable; `qwenbot selftest` shows it in speech-swift's dictionary, and how recognition hears
-      it said; "Hey Qwen" from across the room is heard the first time, or after one repeat, which teaches it.
+- [ ] "Qwen" is one syllable, "kwen". If `qwenbot selftest`'s "Hearing its own name" isn't ok, run `qwenbot voice
+      name` with the app open (it tries spellings in Qwen's voice and keeps the one heard as its name), quit and
+      reopen Qwen, and run the self-test again. "Hey Qwen" from across the room is heard the first time, or after one
+      repeat, which teaches it; `grep "wasn't for Qwen" ~/qwen-home/data/logs/app-core.log` shows how it was heard.
 - [ ] Switching personas changes the voice and the manner at once; `qwenbot selftest` names a persona voice that
       speech-server doesn't have.
 - [ ] "Qwen, shorter answers" and "Qwen, talk slower" take effect at once and show in the Rules tab, which resets
@@ -116,8 +126,9 @@ fails, paste its output (and `qwenbot doctor`'s) into the chat.
       short things, `quick`.
 - [ ] "Qwen, ..." shows "hearing" within about two seconds of starting to speak, with your words; "What's the
       weather, Qwen?" is answered; after Qwen asks a question, you have time to answer without its name.
-- [ ] Chat tab: each turn and answer appears as it happens, your words while you speak; Clear empties it; after
-      quitting and reopening Qwen it's empty.
+- [ ] Chat tab: each turn and answer appears as it happens, your words while you speak; typing in its box at the
+      bottom (the Home tab has none now) sends to Qwen and shows at once; Clear empties it; after quitting and
+      reopening Qwen it's empty.
 - [ ] Opening the panel at each corner, on each screen, keeps the whole panel and the orb on the screen, on a short
       screen too; unplugging or rearranging a display moves it back into a corner.
 - [ ] `qwenbot selftest`'s speech recognition check scores 85% or more (if so, misheard words come from the

@@ -45,7 +45,7 @@ class Child:
 class Noca:
     """Just enough of the noca command for the desktop: its binary, environment, and ``vm credentials``."""
 
-    binary, env = "/usr/local/bin/noca", {"PATH": "/usr/bin"}
+    binary, env = "/usr/local/bin/noca", {"DOCKER_HOST": "unix:///tmp/colima.sock"}  # changes, as noca's are
 
     def __init__(self, answers: dict[tuple[str, ...], str] | None = None) -> None:
         self.answers = answers or {}
@@ -64,6 +64,7 @@ class DesktopCase(TempHome):
         self.up = False  # whether the tunnel answers on its port
         self.started: list[list[str]] = []
         self.children: list[Child] = []
+        self.environments: list[dict | None] = []
         self.exits = False
         self.log_line = ""
         self.noca = Noca({("vm", "credentials", "vm-1", "--output", "json"):
@@ -72,6 +73,7 @@ class DesktopCase(TempHome):
 
     def popen(self, argv, **options):
         self.started.append(argv)
+        self.environments.append(options.get("env"))
         if self.log_line:
             options["stdout"].write(self.log_line.encode() + b"\n")
         child = Child(exits=self.exits)
@@ -111,6 +113,16 @@ class TunnelTests(DesktopCase):
         desktop.stop()
         self.assertTrue(self.children[-1].stopped)
 
+    def test_the_tunnel_gets_the_whole_environment_with_nocas_changes_on_top(self):
+        # Found live: given only noca's DOCKER_HOST, `noca vm tunnel` stopped at once with "$HOME is not defined".
+        import os
+
+        self.desktop().open("vm-1")
+        given = self.environments[0]
+        self.assertEqual(given["HOME"], os.environ["HOME"])
+        self.assertTrue(given["PATH"].startswith(os.environ.get("PATH", "")))
+        self.assertEqual(given["DOCKER_HOST"], "unix:///tmp/colima.sock")
+
     def test_a_tunnel_that_wont_open_says_why_and_names_a_busy_port(self):
         self.exits, self.log_line = True, "Error: listen tcp 127.0.0.1:47650: bind: address already in use"
         with self.assertRaises(DesktopError) as caught:
@@ -119,6 +131,31 @@ class TunnelTests(DesktopCase):
         self.assertIn("address already in use", message)
         self.assertIn("set noca.desktop_port in qwen.yaml", message)
         self.assertIn("desktop-tunnel.log", message)
+
+    def test_no_route_to_host_says_where_macos_lets_qwen_in_and_old_lines_dont_count(self):
+        # Found live: three old "$HOME is not defined" lines, then the tunnel refused by Local Network privacy.
+        self.home.logs.mkdir(parents=True, exist_ok=True)
+        (self.home.logs / "desktop-tunnel.log").write_text("$HOME is not defined\n" * 3)
+        self.exits = True
+        self.log_line = ("Error: connect SSH tunnel to ubuntu@192.168.252.5:22: dial tcp 192.168.252.5:22: connect: "
+                         "no route to host")
+        desktop = Desktop(self.noca, self.home.logs, popen=self.popen, answers=lambda url: False,
+                          clock=lambda: self.now[0], sleep=lambda s: None, address=lambda vm: "192.168.252.5")
+        with self.assertRaises(DesktopError) as caught:
+            desktop.open("vm-1")
+        message = str(caught.exception)
+        self.assertIn("connect: no route to host", message)
+        self.assertNotIn("$HOME", message)  # only this attempt's lines are read
+        self.assertIn("System Settings > Privacy & Security > Local Network", message)
+
+    def test_a_workbench_multipass_moved_is_told_apart_from_a_refusal(self):
+        self.exits = True
+        self.log_line = "Error: connect SSH tunnel to ubuntu@192.168.252.5:22: connect: no route to host"
+        desktop = Desktop(self.noca, self.home.logs, popen=self.popen, answers=lambda url: False,
+                          clock=lambda: self.now[0], sleep=lambda s: None, address=lambda vm: "192.168.64.7")
+        with self.assertRaisesRegex(DesktopError, "NOCA still has the workbench at 192.168.252.5, but Multipass has "
+                                                  "it at 192.168.64.7 now"):
+            desktop.open("vm-1")
 
     def test_a_tunnel_that_never_answers_gives_up_in_seconds(self):
         def popen(argv, **options):
@@ -225,6 +262,17 @@ class RouteTests(TempHome):
     def test_the_desktop_isnt_for_paired_devices(self):
         answer = net.post_json(self.base + "/api/targets/workbench/desktop", {}, timeout=5)  # no token: not the app
         self.assertEqual(answer.status, 401)
+
+    def test_boot_starts_the_workbench_and_says_where_it_is(self):
+        self.core.targets.vm_info = lambda name: {"state": "running", "address": "192.168.252.9"}
+        answer = self.post("/api/targets/workbench/boot")
+        self.assertEqual((answer.status, answer.json(), self.booted), (200, {"address": "192.168.252.9"}, ["vm-1"]))
+
+        def fails(name):
+            raise TargetError("The workbench vm-1 didn't start: instance is deleted")
+
+        self.core.targets.boot = fails
+        self.assertEqual(self.post("/api/targets/workbench/boot").status, 503)
 
     def test_stopping_the_workbench_closes_the_tunnel(self):
         closed = []

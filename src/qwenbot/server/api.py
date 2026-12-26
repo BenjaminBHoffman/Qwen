@@ -168,8 +168,7 @@ class Api:
         text = str(request.json().get("text") or "").strip()
         if not text:
             raise HttpError(400, "Say something first.")
-        self.core.lifecycle.touch()
-        return {"reply": self.core.brain.reply(text, spoken=False)}
+        return {"reply": self.core.reply(text, spoken=False)}  # recorded in the Chat tab, as a typed turn
 
     # Projects ---------------------------------------------------------------------------------------------------
     def projects(self, request: Request) -> list[dict[str, Any]]:
@@ -434,6 +433,13 @@ class Api:
         elif action == "stop":
             self.core.desktop.stop()
             self.core.targets.stop(request.params["tid"])
+        elif action == "boot":  # the workbench running, and where it is: the app asks macOS to let it in there
+            try:
+                vm = self.core.targets.workbench(request.params["tid"])
+                self.core.targets.boot(vm)
+            except TargetError as exc:
+                raise HttpError(503, str(exc)) from None
+            return {"address": str(self.core.targets.vm_info(vm).get("address") or "")}
         elif action == "desktop":  # the workspace window's view: for the Mac app only, since it holds the password
             view_only = request.json().get("view_only", True) is not False
             try:
@@ -546,7 +552,7 @@ class RemoteRoutes:
         if not heard:
             return {"heard": "", "reply": "I didn't catch that.", "audio": ""}
         self.core.lifecycle.touch()
-        reply = self.core.brain.reply(heard, spoken=True, device=request.device)
+        reply = self.core.reply(heard, spoken=True, device=request.device)
         audio = self.core.voice(reply) if reply else None
         return {"heard": heard, "reply": reply, "audio": base64.b64encode(audio).decode() if audio else ""}
 

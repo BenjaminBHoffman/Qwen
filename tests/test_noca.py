@@ -204,18 +204,50 @@ class Equipper:
         return Done(0, "", "")
 
 
+class AddressTests(TempHome):
+    def test_the_workbench_address_comes_from_multipass(self):
+        def runner(args, **kwargs):
+            return Done(0, json.dumps({"info": {"vm-1": {"state": "Running", "ipv4": ["192.168.252.5", "10.0.0.2"]}}}),
+                        "")
+
+        targets = targets_for(runner, FakeNoca())
+        self.assertEqual(targets.vm_info("vm-1")["address"], "192.168.252.5")
+        stopped = targets_for(lambda args, **kw: Done(0, json.dumps({"info": {"vm-1": {"state": "Stopped"}}}), ""),
+                              FakeNoca())
+        self.assertEqual(stopped.vm_info("vm-1")["address"], "")
+
+
 class EquipTests(TempHome):
     def test_the_workbench_gets_its_coding_tools_once(self):
         runner, noca = Equipper(), FakeNoca()
         targets = targets_for(runner, noca)
         self.assertFalse(targets.equipped("vm-1"))
         self.assertEqual(targets.equip("vm-1"), "installed")
-        self.assertIn("docker.io docker-compose-v2 docker-buildx gh", runner.calls[-1][-1])
+        scripts = [call[-1] for call in runner.calls if call[3:6] == ["sudo", "bash", "-c"]]
+        self.assertIn("docker.io docker-compose-v2 docker-buildx gh", scripts[0])
+        self.assertIn("echo checked", scripts[1])  # and the Docker check after it
         self.assertIn(["vm", "services", "restart", "vm-1"], noca.calls)  # so the terminal is in the docker group
         self.assertTrue(targets.equipped("vm-1"))
         restarts = noca.calls.count(["vm", "services", "restart", "vm-1"])
         self.assertEqual(targets.equip("vm-1"), "already there")
         self.assertEqual(noca.calls.count(["vm", "services", "restart", "vm-1"]), restarts)  # nothing new: no restart
+
+    def test_tools_already_there_still_get_docker_set_right_for_the_coder(self):
+        # Found live: the tools were there, yet Docker failed for the coder, whose terminal began before it joined
+        # the docker group; equip now says so and starts NOCA's services again.
+        class Stale(Equipper):
+            def __call__(self, args, **kwargs):
+                if "echo checked" in (args[-1] if args else ""):
+                    self.calls.append(list(args))
+                    return Done(0, "stale\nchecked\n", "")
+                return super().__call__(args, **kwargs)
+
+        runner, noca = Stale(), FakeNoca()
+        targets = targets_for(runner, noca)
+        targets.equip("vm-1")
+        before = noca.calls.count(["vm", "services", "restart", "vm-1"])
+        self.assertEqual(targets.equip("vm-1"), "already there; Docker set right for the coder")
+        self.assertEqual(noca.calls.count(["vm", "services", "restart", "vm-1"]), before + 1)
 
     def test_the_tools_are_current_and_each_download_is_checked(self):
         from qwenbot.noca.targets import EQUIP, TOOLCHAIN, TOOLCHAIN_MARK
@@ -252,7 +284,7 @@ class EquipTests(TempHome):
         core._equip("vm-1", project)
         said = [event.say for event in core.events.recent(10) if "coding tools" in event.say]
         self.assertEqual(len(said), 1)
-        self.assertEqual(sum(1 for call in runner.calls if call[3:6] == ["sudo", "bash", "-c"]), 1)
+        self.assertEqual(sum(1 for call in runner.calls if "echo installed" in (call[-1] if call else "")), 1)
 
 
 class ColimaTests(unittest.TestCase):

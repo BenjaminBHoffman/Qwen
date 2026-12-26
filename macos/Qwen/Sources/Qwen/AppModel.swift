@@ -239,8 +239,12 @@ final class AppModel: ObservableObject {
         if stream.connected {
             stream.type(trimmed)
         } else {
-            act { _ = try await self.client.post("/api/say", ["text": trimmed], as: Ignored.self) }
+            act {
+                _ = try await self.client.post("/api/say", ["text": trimmed], as: Ignored.self)
+                await self.loadChat()  // the answer, in the Chat tab at once
+            }
         }
+        chatSoon()
     }
 
     func decide(_ id: String, approved: Bool) {
@@ -471,6 +475,12 @@ final class AppModel: ObservableObject {
     /// desktop, and answers with the link; the window shows it beside the trail of what Qwen does there.
     func openWorkspace(viewOnly: Bool = true) {
         act {
+            // The workbench running and where it is; then the app itself connects there, which is what makes macOS
+            // ask for Local Network permission (LocalNetwork.swift): refused, the core's tunnel can't get through.
+            let booted = try await self.client.post("/api/targets/workbench/boot", as: WorkbenchAddress.self)
+            if !booted.address.isEmpty, await LocalNetwork.ask(host: booted.address) == .denied {
+                throw CoreError.refused(status: 403, message: LocalNetwork.advice)
+            }
             let view = try await self.desktopView(viewOnly: viewOnly)
             self.onWorkspace?(view)
         }

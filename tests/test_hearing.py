@@ -28,7 +28,7 @@ class LexiconTests(TempHome):
         dictionary(cache / "german" / "dict_de.json", "halˈoː")
         (cache / "kokoro" / "vocab_index.json").write_text(json.dumps({"hello": 1, "world": 2}))
         wanted = lexicon.entries(["Hoffman=/hˈɑfmən/", "Ben=Benn"])
-        self.assertEqual(wanted, {"qwen": "kwˈɛn", "kwen": "kwˈɛn", "hoffman": "hˈɑfmən"})
+        self.assertEqual(wanted, {"qwen": "kwˈɛn", "kwen": "kwˈɛn", "quen": "kwˈɛn", "hoffman": "hˈɑfmən"})
         changed = lexicon.teach(wanted, cache)
         self.assertEqual(sorted(path.name for path in changed), ["gb_gold.json", "us_gold.json"])
         us = json.loads((cache / "kokoro" / "us_gold.json").read_text(encoding="utf-8"))
@@ -41,7 +41,7 @@ class LexiconTests(TempHome):
         say = Pronouncer(lambda: ["Qwen=/tʃwˈɛn/"])
         self.assertEqual(say("Qwen here."), "Qwen here.")  # left as written, so the dictionary's entry applies
         self.assertEqual(lexicon.entries(["Qwen=/tʃwˈɛn/"])["qwen"], "tʃwˈɛn")
-        self.assertEqual(Pronouncer()("Qwen here."), "Kwen here.")  # without one, the respelling still helps
+        self.assertEqual(Pronouncer()("Qwen here."), "Quen here.")  # without one, the respelling still helps
 
     def test_phoneme_entries_are_left_to_the_dictionary_and_respellings_still_apply(self):
         say = Pronouncer(lambda: ["Hoffman=/hˈɑfmən/", "Ana=Ahna"])

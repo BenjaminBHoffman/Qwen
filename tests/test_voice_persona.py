@@ -85,7 +85,7 @@ class PersonaVoiceTests(TempHome):
     def test_what_the_voice_is_given_is_said_right(self):
         core, speaker = self.core()
         core.voice("It's 44 degrees, Qwen says.")
-        self.assertEqual(speaker.said[-1], "Its forty four degrees, Kwen says.")
+        self.assertEqual(speaker.said[-1], "Its forty four degrees, Quen says.")
 
     def test_a_new_persona_brings_its_voice_and_speed_and_starts_fresh(self):
         core, speaker = self.core()

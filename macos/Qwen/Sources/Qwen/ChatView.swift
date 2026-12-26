@@ -1,6 +1,7 @@
-// The Chat tab: what you and Qwen said, as it's said (decision 41). The core holds the transcript, the last 200
-// messages of this session only, in memory, and never writes it anywhere (chat.py), so it's gone when Qwen quits.
-// While you're speaking, your words so far show at the bottom, as the core hears them.
+// The Chat tab: what you and Qwen said, as it's said (decision 41), and where you type to Qwen (ChatInput, pinned under
+// the transcript by the panel). The core holds the transcript, the last 200 messages of this session only, in memory,
+// and never writes it anywhere (chat.py), so it's gone when Qwen quits. While you're speaking, your words so far show
+// at the bottom, as the core hears them.
 import QwenKit
 import SwiftUI
 
@@ -21,7 +22,7 @@ struct ChatView: View {
             Text("Kept only while Qwen is open: the last \(model.chat?.limit ?? 200) messages, in memory, never saved.")
                 .font(.caption2).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
             if messages.isEmpty {
-                Text("Nothing yet. Say \"\(name), ...\" or type to it on the Home tab.")
+                Text("Nothing yet. Say \"\(name), ...\" or type to it below.")
                     .font(.callout).foregroundStyle(Theme.dim)
             }
             ForEach(messages) { message in
@@ -36,6 +37,42 @@ struct ChatView: View {
     }
 
     static let end = "chat-end"
+}
+
+/// Typing to Qwen: sent through the audio stream when it's up (so the answer is spoken too), else through the core's
+/// API; either way it's a typed turn in the transcript.
+struct ChatInput: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var form: ChatForm
+
+    private var empty: Bool { form.typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            TextField("Type to Qwen", text: $form.typed)
+                .hudField()
+                .onSubmit { send() }
+            Button("Send") { send() }
+                .disabled(empty)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Theme.well.opacity(0.6))
+        .overlay(alignment: .top) {
+            Rectangle().fill(Theme.line).frame(height: 1)
+        }
+    }
+
+    private func send() {
+        guard !empty else { return }
+        model.send(form.typed)
+        form.typed = ""
+    }
+}
+
+/// What's being typed to Qwen (an object, not `@State`: see PersonaForm in PersonasView.swift).
+final class ChatForm: ObservableObject {
+    @Published var typed = ""
 }
 
 /// One message: yours on the right in amber, Qwen's on the left, with who, how, and when under it.

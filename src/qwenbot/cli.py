@@ -64,6 +64,9 @@ def main(argv: list[str] | None = None, *, out: Out = print) -> int:
     wake_sub.add_parser("test", help="How often it hears the phrase, and how often it wakes for something else.")
     listen = wake_sub.add_parser("listen", help="Listen on the microphone and wake Qwen at the phrase.")
     listen.add_argument("--parent", type=int, default=0, help="stop when this process ends (the app passes itself)")
+    voice = commands.add_parser("voice", help="Tune how Qwen says its own name (the Qwen app must be open).")
+    voice.add_subparsers(dest="voice_command", required=True).add_parser(
+        "name", help="Try spellings in Qwen's voice; keep the one recognition hears as its name.")
     old = commands.add_parser("import-old", help="Bring over the old assistant's personas and wake phrase.")
     old.add_argument("path", nargs="?", default="~/assistant-home")
     coders = commands.add_parser("coders", help="Compare coders on the same brief (Qwen's core must be running).")
@@ -88,7 +91,8 @@ def main(argv: list[str] | None = None, *, out: Out = print) -> int:
     try:
         handler = {"serve": _serve, "doctor": _doctor, "selftest": _selftest, "models": _models, "noca": _noca,
                    "wakeword": _wakeword, "prepare": _prepare, "settings": _settings,
-                   "import-old": _import_old, "say": _say, "project": _project, "coders": _coders}[args.command]
+                   "import-old": _import_old, "say": _say, "project": _project, "coders": _coders,
+                   "voice": _voice}[args.command]
         return handler(home, args, out)
     except settings_module.SettingsError as exc:
         out(f"Qwen's settings need fixing: {exc}")
@@ -402,6 +406,54 @@ class CoreLink:
         except net.NetError:
             return None
         return response.json() if response.status == 200 else None
+
+
+# voice name --------------------------------------------------------------------------------------------------------
+def _voice(home: Home, args: argparse.Namespace, out: Out) -> int:
+    """``qwenbot voice name``: each of a few spellings said in Qwen's voice ("Hey Quen, what time is it?") and heard
+    back through the recognizer, as the self-test does; the first heard as its name is kept in voice.pronounce."""
+    from urllib.parse import quote
+
+    from .voice.pronounce import choose_spelling, with_spelling
+
+    settings = settings_module.load(home)
+    link = CoreLink(home)
+    headers = {"X-Qwen-Token": home.token()}
+
+    def hear(spelling: str) -> str | None:
+        line = quote(f"Hey {spelling}, what time is it?")
+        try:
+            sample = net.request("GET", link._url(f"/api/personas/{quote(settings.persona)}/preview?text={line}"),
+                                 timeout=180, headers=headers)
+            if sample.status != 200:
+                return ""
+            heard = net.request("POST", link._url("/api/transcribe"), body=sample.body, timeout=90,
+                                headers={**headers, "Content-Type": "audio/wav"})
+            return str(heard.json().get("text") or "") if heard.status == 200 else ""
+        except (net.NetError, ValueError):
+            return None
+
+    def counts(text: str) -> bool:
+        try:
+            judged = net.post_json(link._url("/api/addressed"), {"text": text}, timeout=10, headers=headers)
+            return judged.status == 200 and bool(judged.json().get("for_qwen"))
+        except (net.NetError, ValueError):
+            return False
+
+    out("Saying its name a few ways in Qwen's voice, and listening to each (a minute or so)...")
+    chosen, tried = choose_spelling(hear, counts)
+    for spelling, heard, named in tried:
+        out(f'  "{spelling}": heard as "{heard[:50]}"' + (", its name" if named else ""))
+    if not tried:
+        out("Qwen's core isn't running; open the Qwen app first.")
+        return 1
+    if chosen is None:
+        out("Recognition didn't hear any of them as its name. Add how it was heard to voice.name_sounds_like in "
+            "qwen.yaml, or paste this into the chat.")
+        return 1
+    settings_module.update(home, {"voice.pronounce": with_spelling(list(settings.voice.pronounce), chosen)})
+    out(f'Kept: Qwen says its name as "{chosen}". Quit Qwen (its menu bar item) and open it again to use it.')
+    return 0
 
 
 # import-old, say, project ------------------------------------------------------------------------------------------

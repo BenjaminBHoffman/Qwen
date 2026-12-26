@@ -258,6 +258,12 @@ public struct TargetInfo: Decodable, Equatable, Identifiable {
     public var desktopUrl: String?
     public var approval: String?
     public var problem: String?
+    public var address: String?  // the workbench's address on this Mac's local network, from Multipass
+}
+
+/// The workbench booted (``POST /api/targets/workbench/boot``) and where it is, so the app can ask macOS to let it in.
+public struct WorkbenchAddress: Decodable, Equatable {
+    public var address: String
 }
 
 /// The owner's standing rules (the Rules tab), and the facts Qwen remembers (rules.py).

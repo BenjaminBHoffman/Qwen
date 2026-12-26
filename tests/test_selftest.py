@@ -94,7 +94,7 @@ class SelfTestTests(TempHome):
         self.core.settings.port = 0
         self.core.streams = 1  # the app's audio stream is connected
         self.core.transcriber = SimpleNamespace(  # hears what the voice was last asked to say
-            transcribe=lambda body, kind: self.name_heard if "Kwen" in getattr(self.voice, "last", "") else self.heard)
+            transcribe=lambda body, kind: self.name_heard if "Quen" in getattr(self.voice, "last", "") else self.heard)
         self.heard = "Please remind me to call my sister about the trip on Friday morning."
         self.name_heard = "Hey Gwen, what time is it?"
         self.app_says: str | None = PLAYED  # what the app logs when the core sends it the self-test's sentence
@@ -285,5 +285,5 @@ class SelfTestTests(TempHome):
         self.name_heard = "Hey Owen, what time is it?"
         self.selftest(quick=True).run()
         self.assertTrue(self.lines('FIX  Hearing its own name (said in Qwen\'s voice): recognition heard "Hey Owen'))
-        self.assertTrue(any("learns how recognition spells it" in line for line in self.said))
+        self.assertTrue(any("qwenbot voice name" in line for line in self.said))  # the way to put it right
 
