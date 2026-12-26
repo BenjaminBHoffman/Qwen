@@ -1,6 +1,7 @@
 // The audio stream's protocol (voice/stream.py), from the app's side. The app sends a hello with
-// its audio's rate, format, and channels, then audio; `played` as each sentence ends, `stop`, `text`, and `ack`.
-// The core sends JSON messages, and after each `say` with audio, one binary message: that sentence as WAV.
+// its audio's rate, format, and channels, and the features it handles (`pause`: holding what plays and going on;
+// `cue`: short listening sounds), then audio; `played` as each sentence ends, `stop`, `text`, and `ack`.
+// The core sends JSON messages, and after each `say` or `cue` with audio, one binary message: its WAV.
 import Foundation
 
 /// A message from the core on the stream.
@@ -11,6 +12,12 @@ public enum StreamEvent: Equatable {
     case say(id: Int, text: String, audio: Bool)
     case reply(say: String, show: String)
     case stop
+    /// Hold what plays: the owner is talking over Qwen, and the core decides from their words (decision 45).
+    case pause
+    /// Go on with what was held.
+    case resume
+    /// A short listening sound ("uh-huh") while the owner thinks aloud; its WAV follows, and it's not a caption.
+    case cue(id: Int)
     case done(followUp: Bool)
     case shown(Announced)
     case error(String)
@@ -28,17 +35,29 @@ public struct Announced: Equatable {
 }
 
 /// One sentence to play: its number (for `played`), its text, and its WAV, or `nil` to say it with the Mac's voice.
+/// A `cue` is a listening sound rather than something Qwen says.
 public struct Sentence: Equatable {
     public var id: Int
     public var text: String
     public var wav: Data?
+    public var cue: Bool = false
 }
 
 public enum StreamMessages {
     /// The first message: the audio the app will send, exactly as it is (the core never assumes it).
-    public static func hello(rate: Int, format: String, channels: Int) -> String {
-        encode(["type": "hello", "rate": rate, "format": format, "channels": channels])
+    /// `echoCancelled` tells the core whether Qwen's voice is taken out of the microphone (decision 62): without
+    /// it, the core starts no turn while Qwen speaks. Left out, the hello is as an older app sent it.
+    public static func hello(rate: Int, format: String, channels: Int, echoCancelled: Bool? = nil) -> String {
+        var listed = features
+        if let echoCancelled = echoCancelled {
+            listed.append(echoCancelled ? "echo-cancelled" : "echo-open")
+        }
+        return encode(["type": "hello", "rate": rate, "format": format, "channels": channels, "features": listed])
     }
+
+    /// What this app handles beyond sentences and stops; the core sends only what's listed (an older app lists
+    /// nothing and gets the older behavior).
+    public static let features = ["pause", "cue"]
 
     public static func played(_ id: Int) -> String { encode(["type": "played", "id": id]) }
 
@@ -47,6 +66,8 @@ public enum StreamMessages {
     public static func text(_ text: String) -> String { encode(["type": "text", "text": text]) }
 
     public static let stop = "{\"type\":\"stop\"}"
+    /// The orb tapped while the conversation is open: it ends (decision 54).
+    public static let end = "{\"type\":\"end\"}"
 
     /// A text message from the core; anything unexpected is `.unknown`, never a crash.
     public static func decode(_ text: String) -> StreamEvent {
@@ -69,6 +90,12 @@ public enum StreamMessages {
             return .reply(say: object["say"] as? String ?? "", show: object["show"] as? String ?? "")
         case "stop":
             return .stop
+        case "pause":
+            return .pause
+        case "resume":
+            return .resume
+        case "cue":
+            return .cue(id: object["id"] as? Int ?? 0)
         case "done":
             return .done(followUp: object["follow_up"] as? Bool ?? false)
         case "event":
@@ -90,9 +117,9 @@ public enum StreamMessages {
     }
 }
 
-/// Pairs each `say` with the WAV that follows it. A `stop` drops a sentence still waiting for its audio.
+/// Pairs each `say` (and `cue`) with the WAV that follows it. A `stop` drops one still waiting for its audio.
 public struct SentenceAssembler {
-    private var waiting: (id: Int, text: String)?
+    private var waiting: (id: Int, text: String, cue: Bool)?
 
     public init() {}
 
@@ -101,11 +128,14 @@ public struct SentenceAssembler {
         switch event {
         case .say(let id, let text, let audio):
             if audio {
-                waiting = (id, text)
+                waiting = (id, text, false)
                 return nil
             }
             waiting = nil
             return Sentence(id: id, text: text, wav: nil)
+        case .cue(let id):
+            waiting = (id, "", true)
+            return nil
         case .stop:
             waiting = nil
             return nil
@@ -118,6 +148,6 @@ public struct SentenceAssembler {
     public mutating func take(audio: Data) -> Sentence? {
         guard let said = waiting else { return nil }
         waiting = nil
-        return Sentence(id: said.id, text: said.text, wav: audio)
+        return Sentence(id: said.id, text: said.text, wav: audio, cue: said.cue)
     }
 }

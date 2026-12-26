@@ -11,8 +11,8 @@ struct PanelView: View {
         if model.expanded {
             ExpandedPanel(model: model)
         } else {
-            OrbButton(model: model)
-                .frame(width: 196, height: 196)
+            OrbButton(model: model, side: model.orbSide * 180 / 196)  // the persona's size (decision 59)
+                .frame(width: model.orbSide, height: model.orbSide)
         }
     }
 }
@@ -117,14 +117,20 @@ struct StatusColumn: View {
                 Text(model.orbMode.rawValue).font(Theme.mono(9, .semibold)).tracking(1.5).textCase(.uppercase)
                     .foregroundStyle(Theme.dim)
             }
+            // What you said, as Qwen heard it, so you can check it came through; Qwen's own words are in the
+            // Chat tab only (decision 61).
             if !model.heard.isEmpty {
-                Text(model.heard).font(Theme.mono(10)).foregroundStyle(Theme.dim).lineLimit(2)
+                Text(model.heard)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.ink)
+                    .multilineTextAlignment(trailing ? .trailing : .leading)
+                    .lineLimit(5)
             }
-            Text(model.caption.isEmpty ? model.statusLine : model.caption)
-                .font(.system(size: 12))
-                .foregroundStyle(Theme.ink)
+            Text(model.statusLine)
+                .font(Theme.mono(10))
+                .foregroundStyle(Theme.dim)
                 .multilineTextAlignment(trailing ? .trailing : .leading)
-                .lineLimit(5)
+                .lineLimit(2)
             Button("Talk") { model.talk() }
                 .controlSize(.small)
         }
@@ -137,10 +143,11 @@ struct StatusColumn: View {
 /// The mouse is AppKit's (OrbHitView), so a click lands even while the panel isn't the key window.
 struct OrbButton: View {
     @ObservedObject var model: AppModel
+    var side: CGFloat = 180
 
     var body: some View {
         OrbView(model: model, onClick: { toggle() }, onMove: { phase in model.onMove?(phase) })
-            .frame(width: 180, height: 180)
+            .frame(width: side, height: side)
             .background(Circle().fill(Color.black.opacity(0.012)))  // nearly invisible, but it takes the clicks
     }
 

@@ -32,6 +32,13 @@ CORNERS = ("top-left", "top-right", "bottom-left", "bottom-right")
 
 SENSITIVITIES = ("low", "normal", "high")
 PATIENCES = ("quick", "normal", "patient")
+# Talking over Qwen (decisions 45, 52): only its name or a stop counts (words); or Qwen keeps talking and your words
+# decide once you finish (listen); or it holds its voice the moment you start (pause: headphones, or a quiet room).
+BARGE_INS = ("words", "listen", "pause")
+# Defaults an earlier release shipped and a later one changed because they misbehaved (decision 52): sync moves a
+# file still holding the shipped value to the new one. A value the owner chose differently is kept.
+REVISED_DEFAULTS: dict[str, tuple[Any, Any]] = {"voice.barge_in": ("pause", "words"),
+                                                "voice.listening_sounds": (True, False)}
 
 
 class SettingsError(ValueError):
@@ -72,6 +79,8 @@ class Models:
     orchestrator: ModelSettings = field(default_factory=_orchestrator)
     coder: ModelSettings = field(default_factory=_coder)
     gateway_port: int = 47610
+    orchestrator_idle_minutes: float = 3.0  # Glimmer unloads this long after its last request, no project running
+    brain_idle_minutes: float = 45.0  # the brain stays loaded this long after its last use (decision 62)
 
     @property
     def separate_coder(self) -> bool:
@@ -82,7 +91,7 @@ class Models:
 class Lifecycle:
     doze_after_minutes: float = 2.0
     sleep_after_minutes: float = 30.0
-    work_on_battery: bool = False
+    battery_floor_percent: int = 20  # on battery, project work rests below this charge (decision 63)
 
 
 @dataclass
@@ -122,12 +131,21 @@ class Voice:
     wake_threshold: float = 0.5
     wake_sounds_like: str = "kwen wake up"
     follow_up_seconds: float = 8.0
+    conversation_seconds: float = 120.0  # how long your own voice keeps a conversation open (needs voice ID)
+    owner_voice_match: float = 0.4  # how close a voice must be to your voiceprint to count as yours there
     smart_turn: bool = True
     design_model: str = "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit"
     voice_id_threshold: float = 0.55
     needs_name: bool = True
     sensitivity: str = "normal"  # how soft a voice starts a turn: low, normal, or high (stream.SENSITIVITY)
     patience: str = "normal"  # how long a pause ends a turn: quick, normal, or patient (stream.PATIENCE)
+    listening_sounds: bool = False  # now and then a soft "uh-huh" while you think aloud (a trial: decision 52)
+    eager_recognition: bool = False  # recognize the turn so far at each pause (a trial: decision 52)
+    conversation_mode: bool = True  # the name once (or a tap on the orb), then just talk until you stop (decision 54)
+    session_quiet_seconds: float = 90.0  # how long a conversation stays open with nothing said to Qwen
+    steady_pace: bool = True  # say what's ready together, trim the voice's silences, pause like a person (decision 58)
+    first_clause: bool = True  # say a reply's first clause as soon as it's written, so speech starts sooner
+    barge_in: str = "words"  # talking over Qwen: words, listen, or pause (BARGE_INS)
     longest_turn_seconds: float = 120.0  # the longest one turn may be
     pronounce: list[str] = field(default_factory=list)  # "Word=Respelling": how the voice should say a name
     name_sounds_like: list[str] = field(default_factory=lambda: list(SOUNDS_LIKE))
@@ -137,6 +155,16 @@ class Voice:
 class Remote:
     enabled: bool = False
     allowed_logins: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Live:
+    """Live mode (decision 55): NVIDIA's full-duplex VoiceChat holds the conversation and asks Qwen's brain."""
+    command: str = "speech"  # speech-swift's command line (Homebrew's speech), which runs VoiceChat
+    model: str = "aufklarer/VoiceChat-11B-Perception-MLX-int5"  # NVIDIA's VoiceChat 11B, INT5 (about 9 GB)
+    tool_timeout_seconds: int = 45  # how long VoiceChat waits for Qwen's brain to answer what it asked
+    max_minutes: float = 30.0  # Live mode ends by itself after this long
+    mcp_config: str = ""  # a tool settings file of your own for speech voice-chat; empty: Qwen writes its own
 
 
 @dataclass
@@ -155,6 +183,7 @@ class Settings:
     noca: Noca = field(default_factory=Noca)
     voice: Voice = field(default_factory=Voice)
     remote: Remote = field(default_factory=Remote)
+    live: Live = field(default_factory=Live)
 
     def check(self) -> Settings:
         """Range checks the type checks can't express; raises ``SettingsError``."""
@@ -166,12 +195,30 @@ class Settings:
             raise SettingsError("port and models.gateway_port must be between 1024 and 65535.")
         if not 1024 <= self.noca.desktop_port <= 65535:
             raise SettingsError("noca.desktop_port must be between 1024 and 65535.")
+        if not 5 <= self.live.tool_timeout_seconds <= 300:
+            raise SettingsError("live.tool_timeout_seconds must be between 5 and 300.")
+        if not 1 <= self.live.max_minutes <= 240:
+            raise SettingsError("live.max_minutes must be between 1 and 240.")
+        if not str(self.live.model).strip() or not str(self.live.command).strip():
+            raise SettingsError("live.model and live.command can't be empty.")
+        if not 10 <= self.voice.session_quiet_seconds <= 900:
+            raise SettingsError("voice.session_quiet_seconds must be between 10 and 900.")
+        if not 0 <= self.lifecycle.battery_floor_percent <= 100:
+            raise SettingsError("lifecycle.battery_floor_percent must be between 0 and 100.")
+        if not 1 <= self.models.brain_idle_minutes <= 720:
+            raise SettingsError("models.brain_idle_minutes must be between 1 and 720.")
+        if not 0 < self.models.orchestrator_idle_minutes <= 120:
+            raise SettingsError("models.orchestrator_idle_minutes must be more than 0 and at most 120.")
         if not 8 <= self.models.budget_gb <= 512:
             raise SettingsError("models.budget_gb must be between 8 and 512.")
         if self.models.engine not in ENGINES:
             raise SettingsError(f"models.engine must be one of {', '.join(ENGINES)}.")
         if self.voice.engine not in ("neural-engine", "gpu"):
             raise SettingsError("voice.engine must be neural-engine or gpu.")
+        if not 0 <= self.voice.conversation_seconds <= 1800:
+            raise SettingsError("voice.conversation_seconds must be between 0 (off) and 1800.")
+        if not 0 < self.voice.owner_voice_match < 1:
+            raise SettingsError("voice.owner_voice_match must be between 0 and 1.")
         if not 0 < self.voice.voice_id_threshold < 1:
             raise SettingsError("voice.voice_id_threshold must be between 0 and 1.")
         if self.noca.mac_approval not in ("each_time", "once_per_project"):
@@ -182,6 +229,8 @@ class Settings:
             raise SettingsError(f"voice.sensitivity must be one of {', '.join(SENSITIVITIES)}.")
         if self.voice.patience not in PATIENCES:
             raise SettingsError(f"voice.patience must be one of {', '.join(PATIENCES)}.")
+        if self.voice.barge_in not in BARGE_INS:
+            raise SettingsError(f"voice.barge_in must be one of {', '.join(BARGE_INS)}.")
         if not 10 <= self.voice.longest_turn_seconds <= 300:
             raise SettingsError("voice.longest_turn_seconds must be between 10 and 300.")
         for role in ("brain", "orchestrator", "coder"):
@@ -214,10 +263,11 @@ class Synced:
     created: bool
     added: list[str]
     removed: list[str]
+    revised: list[str] = field(default_factory=list)  # shipped defaults moved to their new value (decision 52)
 
     @property
     def changed(self) -> bool:
-        return self.created or bool(self.added or self.removed)
+        return self.created or bool(self.added or self.removed or self.revised)
 
 
 def sync(home: Home) -> Synced:
@@ -236,12 +286,31 @@ def sync(home: Home) -> Synced:
         raise SettingsError(f"{path} isn't valid YAML ({exc}), so it wasn't brought up to date.") from None
     have, want = _paths(raw, Settings), _paths(None, Settings)
     added, removed = sorted(want - have), sorted(have - want)
-    if not added and not removed:
+    revised = _revisable(raw)
+    if not added and not removed and not revised:
         return Synced(False, [], [])
     settings = load(home)
+    for dotted in revised:
+        section, key = dotted.split(".")
+        setattr(getattr(settings, section), key, REVISED_DEFAULTS[dotted][1])
+    lifecycle = raw.get("lifecycle") if isinstance(raw, dict) else None
+    if isinstance(lifecycle, dict) and lifecycle.get("work_on_battery") is True:
+        settings.lifecycle.battery_floor_percent = 0  # decision 63: "work on battery" was asked for, so never rest
     write_atomic(path.with_name(path.name + ".bak"), text)
     save(home, settings)
-    return Synced(False, added, removed)
+    return Synced(False, added, removed, revised)
+
+
+def _revisable(raw: Any) -> list[str]:
+    """The settings in ``raw`` (a parsed file) still at a default that was changed since (REVISED_DEFAULTS)."""
+    found = []
+    for dotted, (shipped, _new) in REVISED_DEFAULTS.items():
+        section, key = dotted.split(".")
+        values = raw.get(section) if isinstance(raw, dict) else None
+        value = values.get(key) if isinstance(values, dict) else None
+        if type(value) is type(shipped) and value == shipped:
+            found.append(dotted)
+    return sorted(found)
 
 
 def _paths(raw: Any, kind: type, prefix: str = "") -> set[str]:
@@ -353,13 +422,18 @@ def render(s: Settings) -> str:
         f"  budget_gb: {s.models.budget_gb:g}                # memory the models may use together on this Mac\n"
         f"  engine: {q(s.models.engine)}               # auto (Splash, else llama.cpp), splash, or llama.cpp\n"
         f"  gateway_port: {s.models.gateway_port}           # the one local endpoint every model call goes through\n"
+        f"  orchestrator_idle_minutes: {s.models.orchestrator_idle_minutes:g}   # with no project running, Glimmer "
+        "unloads this long after its last request, freeing its memory\n"
+        f"  brain_idle_minutes: {s.models.brain_idle_minutes:g}   # the brain stays loaded this long after its last "
+        "use, even while Qwen dozes (loading it again takes 10 to 20 s)\n"
         + model("brain", s.models.brain, "Qwen4-35B-A3B: conversation; effort off for quick replies")
         + model("orchestrator", s.models.orchestrator, "Muse Glimmer 1.5: design, plans, review, and the code")
         + model("coder", s.models.coder, "empty: Glimmer codes; or a separate coder, such as Cascade-3")
         + "lifecycle:\n"
         f"  doze_after_minutes: {s.lifecycle.doze_after_minutes:g}\n"
         f"  sleep_after_minutes: {s.lifecycle.sleep_after_minutes:g}\n"
-        f"  work_on_battery: {str(s.lifecycle.work_on_battery).lower()}     # heavy model work waits for power\n"
+        f"  battery_floor_percent: {s.lifecycle.battery_floor_percent}   # on battery, project work rests below this "
+        "charge and picks up again once charging (0: never rests; 100: rests whenever on battery)\n"
         "work:\n"
         f"  max_milestones: {s.work.max_milestones}\n  coder_turns: {s.work.coder_turns}"
         "              # tool calls per milestone attempt\n"
@@ -384,12 +458,30 @@ def render(s: Settings) -> str:
         f"  speech_rate: {s.voice.speech_rate:g}\n  wake_threshold: {s.voice.wake_threshold:g}\n"
         f"  wake_sounds_like: {q(s.voice.wake_sounds_like)}   # how macOS's voices are asked to say the phrase "
         "when training (some spell \"Qwen\" out)\n"
-        f"  follow_up_seconds: {s.voice.follow_up_seconds:g}\n"
+        f"  follow_up_seconds: {s.voice.follow_up_seconds:g}          # anyone may go on without the name this long\n"
+        f"  conversation_seconds: {s.voice.conversation_seconds:g}     # your own voice, this long (needs voice ID in "
+        "the Devices tab; 0 turns it off)\n"
+        f"  owner_voice_match: {s.voice.owner_voice_match:g}        # how close a voice must be to your voiceprint to "
+        "count as yours there\n"
         f"  smart_turn: {str(s.voice.smart_turn).lower()}          # Smart Turn decides when you've finished\n"
         f"  design_model: {q(s.voice.design_model)}\n"
         f"  voice_id_threshold: {s.voice.voice_id_threshold:g}   # how close a voice must be to your voiceprint\n"
         f"  sensitivity: {q(s.voice.sensitivity)}     # how soft a voice Qwen hears: low, normal, or high\n"
         f"  patience: {q(s.voice.patience)}        # how long a pause before Qwen answers: quick, normal, or patient\n"
+        f"  listening_sounds: {str(s.voice.listening_sounds).lower()}    # a trial: now and then a soft \"uh-huh\" "
+        "while you think aloud\n"
+        f"  conversation_mode: {str(s.voice.conversation_mode).lower()}   # say the name once (or tap the orb), then "
+        "just talk; \"that's all\" or a tap ends it\n"
+        f"  session_quiet_seconds: {s.voice.session_quiet_seconds:g}   # it ends by itself after this long with "
+        "nothing said to Qwen\n"
+        f"  steady_pace: {str(s.voice.steady_pace).lower()}         # speak at an even pace: what's ready is said "
+        "together, with a person's pauses between sentences\n"
+        f"  first_clause: {str(s.voice.first_clause).lower()}        # say a reply's first clause as soon as it's "
+        "written, so speech starts sooner\n"
+        f"  barge_in: {q(s.voice.barge_in)}         # talking over Qwen: words (only stop or its name), listen (it "
+        "keeps talking, then your words decide), or pause (it holds at once; use headphones)\n"
+        f"  eager_recognition: {str(s.voice.eager_recognition).lower()}   # a trial: recognize your turn so far at "
+        "each pause\n"
         f"  longest_turn_seconds: {s.voice.longest_turn_seconds:g}   # the longest you can speak in one turn (10 to "
         "300)\n"
         f"  needs_name: {str(s.voice.needs_name).lower()}          # answer only to \"Qwen, ...\", in a conversation, "
@@ -401,6 +493,12 @@ def render(s: Settings) -> str:
         "remote:\n"
         f"  enabled: {str(s.remote.enabled).lower()}             # phones and PCs over Tailscale Serve\n"
         f"  allowed_logins: {logins}\n"
+        "live:                         # Live mode: NVIDIA's VoiceChat listens while it talks, and asks Qwen\n"
+        f"  command: {q(s.live.command)}             # speech-swift's command line, which runs it\n"
+        f"  model: {q(s.live.model)}\n"
+        f"  tool_timeout_seconds: {s.live.tool_timeout_seconds}       # how long it waits for Qwen's brain\n"
+        f"  max_minutes: {s.live.max_minutes:g}               # it ends by itself after this long\n"
+        f"  mcp_config: {q(s.live.mcp_config)}               # your own tool settings file; empty: Qwen's\n"
     )
 
 

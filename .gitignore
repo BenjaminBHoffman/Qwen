@@ -36,3 +36,7 @@ htmlcov/
 
 # The assistant's own data, if a home folder is ever created inside the repository
 assistant-home/
+
+# Swift Package Manager build output and Xcode package files
+.build/
+.swiftpm/

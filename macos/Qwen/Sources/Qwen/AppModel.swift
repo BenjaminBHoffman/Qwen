@@ -37,11 +37,14 @@ final class AppModel: ObservableObject {
     @Published var level: Double = 0
     @Published var heard = ""
     @Published var caption = ""
+    private var napGuard: NSObjectProtocol?  // held for the app's life: no App Nap
     @Published var problem = ""
     @Published var tab: Tab = .home
     @Published var expanded = false { didSet { onLayoutChange?() } }
     @Published var corner: Corner = .bottomRight { didSet { onLayoutChange?() } }
-    @Published var personas: PersonaList?
+    @Published var personas: PersonaList? {
+        didSet { orbMayHaveResized() }
+    }
     @Published var plugins: [PluginInfo] = []
     @Published var devices: DevicesInfo?
     @Published var pairing: PairingCode?
@@ -73,6 +76,9 @@ final class AppModel: ObservableObject {
 
     var statusLine: String {
         guard let summary = summary else { return core?.gaveUp.isEmpty == false ? core!.gaveUp : "Starting..." }
+        if streamState == "live" {
+            return "Live mode: say goodbye, or tap the orb, to come back"
+        }
         if let current = summary.current {
             return "\(summary.name) is working on \(current.title) (\(current.done) of \(current.total))"
         }
@@ -83,6 +89,10 @@ final class AppModel: ObservableObject {
     func start() {
         AppLog.shared.start(home: paths.home)
         AppLog.shared.write("app: started")
+        // No App Nap (decision 62): with the display asleep macOS slowed the app's timers, and a sentence was
+        // reported played eight hours late; Qwen listens and speaks, so its timing has to hold.
+        napGuard = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], reason: "Qwen listens and speaks")
         notifications.onDecision = { [weak self] id, approved in self?.decide(id, approved: approved) }
         notifications.start()
         startChildren()
@@ -173,6 +183,11 @@ final class AppModel: ObservableObject {
         do {
             let fresh: Summary = try await client.get("/api/summary")
             summary = fresh
+            if let active = fresh.persona?.slug, personas?.active != active,  // the orb follows the persona
+               let list: PersonaList = try? await client.get("/api/personas") {
+                personas = list
+            }
+            orbMayHaveResized()
             if let wanted = Corner(rawValue: fresh.corner), wanted != corner { corner = wanted }
             if let version = fresh.chatVersion, version != chat?.version, expanded, tab == .chat {
                 await loadChat()
@@ -186,7 +201,8 @@ final class AppModel: ObservableObject {
             }
             // Always listening while the stream is up: the core answers only its name, an open conversation, and
             // its own updates, and drops the rest unheard (voice/address.py).
-            audio.set(capture: micAllowed && stream.connected)
+            // Live mode has its own microphone (decision 55): the app lets go of it meanwhile.
+            audio.set(capture: micAllowed && stream.connected && streamState != "live")
             if !problem.isEmpty && problem.hasPrefix("Qwen's core") { problem = "" }
         } catch CoreError.notRunning {
             summary = nil
@@ -201,6 +217,9 @@ final class AppModel: ObservableObject {
         switch event {
         case .state(let state):
             streamState = state
+            if state == "live" {
+                audio.set(capture: false)
+            }
         case .heard(let text, _):
             heard = text
         case .say(_, let text, _):
@@ -221,9 +240,39 @@ final class AppModel: ObservableObject {
 
     // Conversation -------------------------------------------------------------------------------------------------
     /// The orb was tapped: wake and listen, or stop talking if Qwen is speaking.
+    /// The orb's look: the active persona's (decision 59), or Qwen's own.
+    var orbLook: OrbLook {
+        let active = summary?.persona?.slug ?? personas?.active
+        return personas?.personas.first { $0.slug == active }?.orb ?? OrbLook()
+    }
+
+    /// The closed orb's side, in points: 196 at its usual size.
+    var orbSide: CGFloat {
+        CGFloat(196.0 * min(1.5, max(0.6, orbLook.size)))
+    }
+
+    private var placedSide: CGFloat = 196
+
+    private func orbMayHaveResized() {
+        let side = orbSide
+        if side != placedSide {
+            placedSide = side
+            onLayoutChange?()
+        }
+    }
+
     func talk() {
+        if streamState == "live" {  // back from Live mode (decision 55)
+            Task { _ = try? await client.post("/api/live", ["on": false], as: Ignored.self) }
+            return
+        }
         if orbMode == .speaking {
             stream.stop()
+            return
+        }
+        if streamState == "listening" {  // the conversation is open: a tap ends it (decision 54)
+            stream.end()
+            heard = ""
             return
         }
         caption = ""

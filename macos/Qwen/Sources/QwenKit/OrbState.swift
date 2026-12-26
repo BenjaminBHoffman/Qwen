@@ -81,6 +81,7 @@ public struct OrbDynamics: Equatable {
         case "hearing": return .hearing
         case "thinking": return .thinking
         case "listening": return waiting ? .attention : .listening
+        case "live": return .listening  // Live mode has the conversation (decision 55)
         default: break
         }
         if waiting { return .attention }

@@ -104,9 +104,12 @@ final class CornerPanelController: NSObject, NSWindowDelegate {
 
     var isVisible: Bool { panel?.isVisible ?? false }
 
+    /// The closed orb's window: the persona's orb size (decision 59), 196 points at its usual size.
+    private var compactSize: CGSize { CGSize(width: model.orbSide, height: model.orbSide) }
+
     func show() {
         if panel == nil {
-            let made = FloatingPanel(contentRect: CGRect(origin: .zero, size: Self.compact),
+            let made = FloatingPanel(contentRect: CGRect(origin: .zero, size: compactSize),
                                      styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
                                      backing: .buffered, defer: false)
             made.isFloatingPanel = true
@@ -157,7 +160,7 @@ final class CornerPanelController: NSObject, NSWindowDelegate {
 
     func place(animated: Bool) {
         guard let panel = panel, let screen = display(of: panel) else { return }
-        let wanted = model.expanded ? Self.expanded : Self.compact
+        let wanted = model.expanded ? Self.expanded : compactSize
         let frame = model.corner.frame(for: wanted, in: screen.visibleFrame)  // never past the screen's edges
         placing = true
         panel.hasShadow = model.expanded  // closed, it's the orb alone: no window, so no shadow

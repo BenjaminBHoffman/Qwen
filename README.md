@@ -35,12 +35,18 @@ memory (it works with less, slowly); about 90 GB free.
 
 - **Start**: double-click Qwen on your Desktop (the installer puts it there).
 - **Talk**: start with its name: "Hey Qwen", "Qwen, you there?", "Qwen, what's on today?", or end with it ("What's
-  the weather, Qwen?"). For a few seconds after it answers, carry on without the name. Take your time: a command can
+  the weather, Qwen?"). After that, just talk: the conversation stays open, like a call, until you say "that's all", tap the orb, or say
+  nothing to it for a minute and a half (`voice.conversation_mode`, `voice.session_quiet_seconds`). With your voice
+  recorded (Devices tab, voice ID), someone else still needs the name. Take your time: a command can
   run two minutes, pauses mid-thought don't end it (`voice.patience` in qwen.yaml: quick, normal, or patient), and if
   you go on after Qwen has started thinking, it stops and hears you out, then answers all of it. It ignores
-  everything else in the room: other people, the TV, noises. "Stop" or "wait" interrupts it; "never mind" or "that's
+  everything else in the room: other people, the TV, noises. "Stop" or "wait" interrupts it, and it remembers only what you heard (with `voice.barge_in: listen` in qwen.yaml,
+  anything you say to it over an answer does too, and "mm-hm" doesn't); "never mind" or "that's
   all" ends the conversation; "take five" (or "give me ten minutes") quiets it until the time's up or you call it. It
   speaks unprompted only about the work you gave it.
+- **Live mode** (a trial): "Qwen, go live" hands the conversation to NVIDIA's VoiceChat, which listens while it
+  talks and asks Qwen for anything it needs to know or do. "Goodbye" or a tap on the orb brings Qwen back. It uses its
+  own voice, English only, and about 9 GB more memory while it runs (`qwenbot live on|off|status`).
 - **Build something**: describe it ("make me a command-line tool that tracks my running times"). Qwen asks a
   question or two, then starts a project. You'll hear when milestones finish, when it needs a decision, and when
   it's done; then it offers to copy the project to `~/Qwen Projects`.

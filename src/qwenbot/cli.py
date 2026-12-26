@@ -80,6 +80,16 @@ def main(argv: list[str] | None = None, *, out: Out = print) -> int:
     report_cmd.add_argument("group")
     say = commands.add_parser("say", help="Type something to Qwen (its core must be running).")
     say.add_argument("text")
+    live = commands.add_parser("live", help="Live mode: NVIDIA's VoiceChat listens while it talks, and asks Qwen "
+                                            "(on, off, or status).")
+    live.add_argument("action", nargs="?", default="status", choices=["on", "off", "status"])
+    commands.add_parser("live-tools", help=argparse.SUPPRESS)  # the MCP server speech voice-chat starts
+    e2e = commands.add_parser("e2e", help="Give Qwen a small project, grade what it builds, and write a report "
+                                          "(20 to 60 minutes; the Qwen app must be open).")
+    e2e.add_argument("--grade", metavar="FOLDER", default="", help="grade a folder that's already built instead")
+    e2e.add_argument("--project", metavar="ID", default="", help="grade a finished project again, without "
+                                                                  "building it again")
+    e2e.add_argument("--timeout", type=float, default=90.0, help="minutes to wait for the build (90)")
     project = commands.add_parser("project", help="Start a project without talking.")
     project.add_argument("title")
     project.add_argument("brief")
@@ -92,7 +102,7 @@ def main(argv: list[str] | None = None, *, out: Out = print) -> int:
         handler = {"serve": _serve, "doctor": _doctor, "selftest": _selftest, "models": _models, "noca": _noca,
                    "wakeword": _wakeword, "prepare": _prepare, "settings": _settings,
                    "import-old": _import_old, "say": _say, "project": _project, "coders": _coders,
-                   "voice": _voice}[args.command]
+                   "voice": _voice, "live": _live, "live-tools": _live_tools, "e2e": _e2e}[args.command]
         return handler(home, args, out)
     except settings_module.SettingsError as exc:
         out(f"Qwen's settings need fixing: {exc}")
@@ -134,7 +144,8 @@ def _settings(home: Home, args: argparse.Namespace, out: Out) -> int:
     if synced.created:
         out(f"Wrote {home.settings_file} with every setting at its default.")
     elif synced.changed:
-        changes = [f"added {name}" for name in synced.added] + [f"removed {name}" for name in synced.removed]
+        changes = [f"added {name}" for name in synced.added] + [f"removed {name}" for name in synced.removed] \
+            + [f"{name} back to its safer default" for name in synced.revised]
         out(f"Brought qwen.yaml up to date ({'; '.join(changes)}). Your values are kept; the old file is "
             "qwen.yaml.bak.")
     else:
@@ -486,6 +497,42 @@ def _import_old(home: Home, args: argparse.Namespace, out: Out) -> int:
     if takes:
         out(f"Brought over {takes} of your own wake-phrase recordings (they improve retraining).")
     return 0
+
+
+def _e2e(home: Home, args: argparse.Namespace, out: Out) -> int:
+    """``qwenbot e2e``: the end-to-end orchestration test (decision 60), from the installed copy's tests/e2e."""
+    import os
+    import sys
+
+    folder = Path(os.environ.get("QWEN_E2E_SUITE") or home.root / "app" / "tests" / "e2e").expanduser()
+    if not (folder / "e2e_suite.py").is_file():
+        out(f"The end-to-end test isn't in {folder}; run the installer again (or set QWEN_E2E_SUITE).")
+        return 2
+    sys.path.insert(0, str(folder))
+    import e2e_suite  # type: ignore[import-not-found]
+
+    return e2e_suite.main(home=home.root, grade=args.grade, project=args.project, timeout_minutes=args.timeout,
+                          out=out)
+
+
+def _live(home: Home, args: argparse.Namespace, out: Out) -> int:
+    """``qwenbot live on|off|status``: Live mode, through the running core."""
+    body = {} if args.action == "status" else {"on": args.action == "on"}
+    reply = _call(home, "/api/live", body)
+    if reply is None:
+        out("Qwen's core isn't running; open the Qwen app first.")
+        return 1
+    if reply.get("said"):
+        out(str(reply["said"]))
+    state = "on" if reply.get("active") else "starting" if reply.get("starting") else "off"
+    out(f"Live mode is {state}." + (f" {reply['problem']}" if reply.get("problem") else ""))
+    return 0
+
+
+def _live_tools(home: Home, args: argparse.Namespace, out: Out) -> int:
+    from .live_tools import serve
+
+    return serve(home)
 
 
 def _say(home: Home, args: argparse.Namespace, out: Out) -> int:

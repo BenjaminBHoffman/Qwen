@@ -89,14 +89,22 @@ def checks(home: Home, *, runner: Callable[..., Any] = run) -> list[Check]:
     if settings.voice.engine == "neural-engine":
         add("Speech on the Neural Engine", which("speech-server") is not None, "speech-swift's speech-server",
             "Run the installer (brew install speech); speech runs on the GPU meanwhile.", optional=True)
+    from .live import LiveMode
+
+    live_problem = LiveMode(home, lambda: settings).ready()
+    add("Live mode", not live_problem, "NVIDIA VoiceChat, through speech voice-chat" if not live_problem
+        else live_problem, "brew upgrade speech", optional=True)
     from .voice import turn as turn_module
 
     folder = catalog.snapshot(turn_module.REPO, catalog.hub_cache())
     add("Smart Turn", bool(folder and (folder / turn_module.FILE).is_file()), "hears when you've finished speaking",
         "Run `qwenbot models download` (it fetches Smart Turn too).", optional=True)
     voiceprint = home.data / "voiceprint.json"
-    add("Voice ID", voiceprint.exists(), "on: spoken approvals need your voice" if voiceprint.exists() else
-        "off", "Record your voice in the Devices tab to require it for spoken approvals.", optional=True)
+    add("Voice ID", voiceprint.exists(),
+        "on: spoken approvals need your voice, and your voice keeps conversations open" if voiceprint.exists()
+        else "off",
+        "Record your voice in the Devices tab: spoken approvals need it, and it lets you talk without the name.",
+        optional=True)
     add("Wake phrase model", model_target(settings.wake_phrase, home) is not None,
         f"\"{settings.wake_phrase}\"", "Run `qwenbot wakeword train` (a few minutes).")
     try:

@@ -63,6 +63,34 @@ class Voice:
     speed: float = 1.0  # how fast this persona speaks, 0.7 to 1.4
 
 
+ORB_COLORS = ("core", "center", "shell", "rings", "nodes", "strands", "surge", "attention")
+ORB_RANGES = {"size": (0.6, 1.5), "surge_strength": (0.0, 2.0), "spin": (0.25, 2.0), "halo": (0.0, 2.0)}
+ORB_SWITCHES = ("labels", "ripples", "sparks")
+_HEX = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+
+@dataclass
+class OrbLook:
+    """How this persona's orb looks (decision 59). Each part's color is "#RRGGBB", or empty for Qwen's own amber,
+    which shifts with what it's doing; a chosen color still dims as Qwen dozes and brightens as it speaks."""
+
+    core: str = ""  # the dense sphere of traces
+    center: str = ""  # the white-hot nucleus and its glow
+    shell: str = ""  # the looser mantle of traces around the core
+    rings: str = ""  # the ring of data about its middle, and the ripples while it hears you
+    nodes: str = ""  # the orbiting structures, one for each capability
+    strands: str = ""  # the strands from the core to the capabilities in use
+    surge: str = ""  # the surge of energy while it thinks and speaks: the beam and the sparks
+    attention: str = ""  # what everything leans toward when something needs you
+    size: float = 1.0  # 0.6 to 1.5 times its usual size, closed
+    surge_strength: float = 1.0  # 0 (calm) to 2 (vivid): how much it lights up while it's active
+    spin: float = 1.0  # 0.25 to 2 times its usual speed
+    halo: float = 1.0  # 0 (none) to 2: the glow around it
+    labels: bool = True  # the names of the capabilities in use around it
+    ripples: bool = True  # rings spreading while it hears you
+    sparks: bool = True  # sparks running along its traces and strands
+
+
 @dataclass
 class Persona:
     slug: str
@@ -72,6 +100,7 @@ class Persona:
     voice: Voice = field(default_factory=Voice)
     traits: dict[str, float] = field(default_factory=neutral_traits)  # each slider, -1 to 1; 0 is its own way
     grow: bool = True  # whether it learns from what the owner asks for and how they talk
+    orb: OrbLook = field(default_factory=OrbLook)  # how its orb looks (decision 59)
 
     def clip_path(self, home: Home) -> Path | None:
         return (home.personas / self.voice.clip) if self.voice.clip else None
@@ -295,13 +324,41 @@ def _build(slug: str, raw: dict[str, Any]) -> Persona:
     grow = raw.get("grow", True)
     if not isinstance(grow, bool):
         raise PersonaError("grow is true or false: whether the persona learns from you.")
-    return Persona(slug_of(slug or name), name, personality, style, voice, values, grow)
+    orb = _orb(raw.get("orb") if isinstance(raw.get("orb"), dict) else {})
+    return Persona(slug_of(slug or name), name, personality, style, voice, values, grow, orb)
+
+
+def _orb(raw: dict[str, Any]) -> OrbLook:
+    """An orb's look from a persona file or the app: anything left out keeps Qwen's own."""
+    look = OrbLook()
+    for name in ORB_COLORS:
+        value = str(raw.get(name) or "").strip()
+        if value and not _HEX.match(value):
+            raise PersonaError(f"orb.{name} is a color like #FFB347, or empty for Qwen's own.")
+        setattr(look, name, value.upper())
+    for name, (low, high) in ORB_RANGES.items():
+        if raw.get(name) is None:
+            continue
+        try:
+            number = float(raw[name])
+        except (TypeError, ValueError):
+            raise PersonaError(f"orb.{name} is a number from {low:g} to {high:g}.") from None
+        if not low <= number <= high:
+            raise PersonaError(f"orb.{name} is a number from {low:g} to {high:g}.")
+        setattr(look, name, round(number, 2))
+    for name in ORB_SWITCHES:
+        if raw.get(name) is None:
+            continue
+        if not isinstance(raw[name], bool):
+            raise PersonaError(f"orb.{name} is true or false.")
+        setattr(look, name, raw[name])
+    return look
 
 
 def _merged(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
     """``new`` over ``old``, part by part: the voice and the traits are merged too, not replaced whole."""
-    merged = {**old, **{key: value for key, value in new.items() if key not in ("voice", "traits")}}
-    for part in ("voice", "traits"):
+    merged = {**old, **{key: value for key, value in new.items() if key not in ("voice", "traits", "orb")}}
+    for part in ("voice", "traits", "orb"):
         given = new.get(part)
         if isinstance(given, dict):
             merged[part] = {**(old.get(part) or {}), **given}
@@ -318,6 +375,8 @@ def _fields(kind: type, prefix: str = "") -> set[str]:
             found |= {f"{prefix}voice.{part.name}" for part in fields(Voice)}
         elif item.name == "traits":
             found |= {f"{prefix}traits.{name}" for name in neutral_traits()}
+        elif item.name == "orb":
+            found |= {f"{prefix}orb.{part.name}" for part in fields(OrbLook)}
         else:
             found.add(f"{prefix}{item.name}")
     return found
@@ -339,5 +398,6 @@ def _dump(persona: Persona) -> str:
     header = ("# A Qwen persona. The personality shapes how Qwen talks, never what it may do. A voice clip needs a\n"
               "# statement of who is speaking and why you may use their voice (voice.rights). traits: where each of\n"
               "# the Customize panel's sliders sits, -1 to 1 in quarters (0 is the persona's own way); grow: whether\n"
-              "# it learns from what you ask for and how you talk.\n")
+              "# it learns from what you ask for and how you talk; orb: how its orb looks (colors are #RRGGBB,\n"
+              "# empty for Qwen's own amber).\n")
     return header + yaml.safe_dump(data, sort_keys=False, allow_unicode=True)

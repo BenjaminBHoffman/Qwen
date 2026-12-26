@@ -4,8 +4,10 @@ spoken, answers through the streaming brain, and streams Qwen's voice back, sent
 
 The protocol (``GET /api/stream`` with the token as ``X-Assistant-Token``; on this Mac only):
 - The app sends ``{"type": "hello", "rate": 48000, "format": "s16le" or "f32le", "channels": 1 or 2}`` first, then
-  binary messages of audio in that format. It sends ``{"type": "played", "id": n}`` when it has played sentence
-  ``n``, ``{"type": "stop"}`` for its Stop button, and ``{"type": "text", "text": ...}`` for a typed request.
+  binary messages of audio in that format. Its hello may list ``"features"`` it handles (``"pause"``: holding and
+  resuming what plays; ``"cue"``: listening sounds); the core sends only what the app said it can do. It sends
+  ``{"type": "played", "id": n}`` when it has played sentence ``n``, ``{"type": "stop"}`` for its Stop button,
+  and ``{"type": "text", "text": ...}`` for a typed request.
 - The core sends ``{"type": "ready", "rate": 16000}``, then ``{"type": "state", "state": ...}`` as it changes
   (listening, hearing, thinking, speaking, or the lifecycle's dozing and asleep, when turns aren't taken).
 - While the owner speaks it sends ``{"type": "heard", "text": ..., "final": false}``, and ``"final": true`` when the
@@ -13,7 +15,9 @@ The protocol (``GET /api/stream`` with the token as ``X-Assistant-Token``; on th
 - For each sentence it sends ``{"type": "say", "id": n, "text": ..., "audio": true}`` and then one binary message:
   the sentence as WAV. With ``"audio": false`` the natural voice isn't ready, and the app says it with its own.
 - It also sends ``{"type": "reply", "say": ..., "show": ...}`` for a whole reply's text, ``{"type": "stop"}`` (stop
-  playing now), and ``{"type": "done", "timing": {...}}`` at the end of each turn.
+  playing now), ``{"type": "pause"}`` and ``{"type": "resume"}`` (hold what plays, then carry on),
+  ``{"type": "cue", "id": 0, "audio": true}`` and its WAV (a listening sound, never a caption), and
+  ``{"type": "done", "timing": {...}}`` at the end of each turn.
 
 Guarantees:
 - The audio's rate, format, and channels are the app's to say, never assumed (a lesson from the owner's Mac, in
@@ -27,9 +31,14 @@ Guarantees:
   once a pause begins, later in a longer turn, and must be surer to end a long one. A turn is
   ``voice.longest_turn_seconds`` at most (two minutes). Times are the audio's own, so the detector doesn't depend on
   how fast messages arrive.
-- While Qwen speaks, the owner talking over it stops it: louder than usual (the app's echo cancellation takes most of
-  Qwen's voice out, not all of it), for 120 ms. The turn is cancelled, the app is told to stop playing at once, and
-  what the owner says is the next turn (Q-CONV6). While Qwen only thinks, nothing plays, so the usual bar applies.
+- While Qwen speaks, the owner talking over it holds it (decision 45): louder than usual (the app's echo cancellation
+  takes most of Qwen's voice out, not all of it), for 120 ms, and Qwen's voice pauses at once. Their words then
+  decide: Qwen's own voice heard back, a "mm-hm", or a voice that isn't the owner's, and it goes on where it
+  paused; "stop" stops it; anything else said to it in the conversation is an interruption: the answer is
+  cancelled and what they said is the next turn (Q-CONV6). Talk-over that runs on two seconds stops Qwen without
+  waiting for the end. Every talk-over ends in a resume or a stop, never a voice left held. With
+  ``voice.barge_in: words`` (or an app without pause), Qwen keeps talking and only the name or a stop counts, as
+  before. While Qwen only thinks, nothing plays, so the usual bar applies.
 - A turn that ended too soon is continued (decision 40): if the owner speaks again while Qwen is still thinking about
   their turn, before it has said anything, the answer is dropped at once and what they add joins the turn, which is
   answered whole; within a few seconds of its end, while Qwen has begun to answer, the same, once the words show it
@@ -50,6 +59,7 @@ import logging
 import math
 import sys
 import re
+import queue
 import threading
 import time
 from array import array
@@ -59,6 +69,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from .address import Addressing
+from .pacing import CLAUSE_HOLD, Pacer, ends_sentence, pause_after, tidy
+from .speechtext import for_speech
 from .wsproto import BINARY, TEXT, WebSocket, WebSocketError
 
 log = logging.getLogger(__name__)
@@ -70,6 +82,14 @@ FRAME_MS = 20
 CONTINUE_SECONDS = 4.0  # after a turn ends, speech while Qwen has begun answering may still continue it
 THINKING_CONTINUE_SECONDS = 20.0  # while Qwen thinks and has said nothing yet, speech continues the turn
 FRAME_BYTES = RATE * FRAME_MS // 1000 * 2
+SETTLE_MS = 160  # a pause this long starts recognizing the turn so far, ready if the turn ends there (decision 48)
+ECHO_TAIL_SECONDS = 0.35  # without echo cancellation, how long Qwen's voice lingers in the room once it stops
+LATE_SECONDS = 0.15  # a pause this much longer than planned, between two pieces of an answer, is logged
+CUE_AFTER_MS = 3000  # a listening sound only once the owner has been talking this long (decision 50)
+CUE_EVERY_SECONDS = 10.0  # and no more often than this
+BARGE_COMMIT_MS = 2000  # talking over Qwen this long is an interruption: it stops without waiting for the end
+SPEAKER_WAIT_SECONDS = 0.6  # after recognition, how long a turn waits to know whose voice it was (then: unknown)
+PAUSE_MOST_SECONDS = 15.0  # a held voice the words never decided (a stream fault) carries on after this
 CONTINUING = frozenset(("and", "but", "so", "or", "because", "um", "uh", "er", "like", "the", "a", "an", "to", "with",
                         "if", "then", "when", "that", "which"))
 
@@ -227,6 +247,16 @@ class TurnDetector:
             return "pause"
         return ""
 
+    @property
+    def quiet_ms(self) -> int:
+        """How long the turn has been quiet so far (0 while the owner speaks)."""
+        return self._quiet_run if self.in_turn else 0
+
+    @property
+    def spoken_ms(self) -> int:
+        """How far into the turn the owner last spoke."""
+        return self._last_loud
+
     def early(self) -> float:
         """How far into a pause Smart Turn is asked: soon after a short answer, later in a long command."""
         return min(float(self.early_most), self.early_ms + self._last_loud * 0.1)
@@ -254,6 +284,66 @@ class TurnDetector:
 
 
 
+class _Feed:
+    """An answer's events, read ahead on their own thread, so the voice can see what has already arrived and say
+    it together (decision 58). The events are read in order and handed out in order; a cancelled turn stops the
+    reading at the next event and closes the brain's stream there, as the loop over it did before."""
+
+    def __init__(self, events: Any, cancel: threading.Event) -> None:
+        self._events, self._cancel = events, cancel
+        self._queue: queue.Queue[Any] = queue.Queue()
+        self._pending: deque[Any] = deque()
+        self._thread = threading.Thread(target=self._read, name="audio-turn-feed", daemon=True)
+        self._thread.start()
+
+    def _read(self) -> None:
+        try:
+            for event in self._events:
+                self._queue.put(event)
+                if self._cancel.is_set():
+                    break
+        except Exception:
+            log.exception("A turn on the audio stream failed")
+        finally:
+            try:
+                self._events.close()
+            except Exception:
+                log.debug("Closing a turn's events failed", exc_info=True)
+            self._queue.put(None)
+
+    def next(self) -> Any:
+        """The next event, waiting for it; None at the end (or once the turn is cancelled)."""
+        if self._pending:
+            return self._pending.popleft()
+        while True:
+            try:
+                return self._queue.get(timeout=0.25)
+            except queue.Empty:
+                if self._cancel.is_set():
+                    return None
+
+    def gather(self, texts: list[str], *, wait: float = 0.0) -> None:
+        """Sentences already here join ``texts``; with ``wait``, the next one is waited for that long. Any other
+        event stops the gathering and waits its turn."""
+        deadline = time.monotonic() + wait
+        while not self._pending:
+            remaining = deadline - time.monotonic()
+            try:
+                event = self._queue.get(timeout=remaining) if remaining > 0 else self._queue.get_nowait()
+            except queue.Empty:
+                return
+            if event is not None and event.get("type") == "say":
+                texts.append(str(event["text"]))
+                if wait:
+                    return
+            else:
+                self._pending.append(event)
+                return
+
+    def close(self) -> None:
+        self._thread.join(timeout=2.0)
+
+
 @dataclass
 class _Asked:
     """The owner's last turn being answered, so that more of it, said a moment later, can join it (decision 40)."""
@@ -265,6 +355,7 @@ class _Asked:
     ended: float  # when their turn ended, on the session's clock
     spoke: bool = False  # Qwen has begun saying its answer
     held_until: float = 0.0  # "wait", "hold on" while it thought: what comes next, until then, still continues it
+    session: bool = False  # a follow-up in the owner's open conversation (decision 54)
 
 
 @dataclass
@@ -316,8 +407,15 @@ class AudioSession:
         self._played = 0
         self._playing_until = 0.0
         self._listen_until = 0.0  # the conversation is open until then: no name needed (decision 28)
+        self._session_until = 0.0  # conversation mode: the owner's conversation stays open until then (decision 54)
+        self._short = self._sessioned = False  # how the turn began: in the seconds anyone may go on; in a session
+        self._was_live = False  # Live mode had the microphone and speakers (decision 55)
+        self._owner_until = 0.0  # and for the owner's own voice, until then (decision 47)
         self._barge = self._conversation = self._shown = False
         self._recent: deque[str] = deque(maxlen=6)  # what Qwen said last, to know its own voice heard back
+        self._pacer = Pacer()  # how fast this voice makes audio, learned as it speaks (decision 58)
+        self._spoken_forms: deque[str] = deque(maxlen=6)  # the same, as the voice said it ("44" as "forty four")
+        self._said: deque[tuple[int, str, threading.Event]] = deque(maxlen=64)  # each sentence sent, by turn
         self._plain = Addressing()
         self._state = ""
         self._closed = threading.Event()
@@ -325,6 +423,13 @@ class AudioSession:
         self._seen = feed.last_id if feed is not None else 0
         self._waiting: deque[tuple[float, Any]] = deque(maxlen=20)
         self._saying: _Saying | None = None
+        self._features: frozenset[str] = frozenset()  # what the app said it handles, in its hello
+        self._paused_at: float | None = None  # Qwen's voice is held while the owner talks over it (decision 45)
+        self._committed = False  # this talk-over ran long enough to stop Qwen before it ended
+        self._barge_reply = False  # this talk-over came while Qwen answered the owner (not an announcement)
+        self._over_voice = False  # this talk-over began while Qwen's voice played (not while it only thought)
+        self._settled = False  # the turn so far is being recognized at this pause (decision 48)
+        self._cue_at, self._cue_until = -1e9, 0.0  # the last listening sound: when, and until when it plays
 
     # The reader --------------------------------------------------------------------------------------------------
     def run(self) -> None:
@@ -370,6 +475,11 @@ class AudioSession:
                 raise ValueError("Send {\"type\": \"hello\", \"rate\": ..., \"format\": ...} first.")
             self.resampler = Resampler(int(hello.get("rate") or 0), str(hello.get("format") or "s16le"),
                                        int(hello.get("channels") or 1))
+            features = hello.get("features")
+            self._features = frozenset(str(item) for item in features) if isinstance(features, list) else frozenset()
+            if "echo-open" in self._features:
+                log.warning("The app has no echo cancellation: while Qwen speaks, nothing it hears starts a turn "
+                            "(tap the orb to stop it).")
         except (ValueError, TypeError) as exc:
             self._send({"type": "error", "message": str(exc)})
             return False
@@ -385,6 +495,8 @@ class AudioSession:
         kind = message.get("type") if isinstance(message, dict) else None
         if kind == "played":
             number = _number(message.get("id"))
+            if number <= 0:  # a listening sound (id 0): not one of Qwen's sentences
+                return
             with self._lock:
                 self._played = max(self._played, number)
                 if number >= self._sentence:
@@ -392,6 +504,9 @@ class AudioSession:
         elif kind == "stop":
             with self._lock:
                 self._interrupt()
+        elif kind == "end":  # the orb tapped while the conversation is open: it ends (decision 54)
+            with self._lock:
+                self._end_conversation()
         elif kind == "ack":
             self._report(_number(message.get("id")), "ack")
         elif kind == "text" and str(message.get("text") or "").strip():
@@ -410,19 +525,40 @@ class AudioSession:
         with self._lock:
             if getattr(self.server, "transcriber", None) is None:
                 return
-            speaking = self._busy_speaking()  # the louder bar is for Qwen's own voice, heard back: only while it plays
-            event = self.detector.frame(level(frame), guarded=speaking, words=self._partial)
+            if self._live():  # Live mode hears the owner through its own microphone (decision 55)
+                self._enter_live()
+                return
+            audible = self._audible()  # the louder bar is for Qwen's own voice, heard back: only while it plays
+            if self._hearing is None and "echo-open" in self._features \
+                    and self.clock() < max(self._playing_until, self._cue_until) + ECHO_TAIL_SECONDS:
+                # No echo cancellation (decision 62): Qwen's own voice is in the microphone while it plays, so
+                # nothing heard then starts a turn. Found in the owner's logs: it heard itself and restarted its
+                # answers, stayed quiet for its own words, and took them for talk-over.
+                self._preroll.append(frame)
+                self.detector.frame(0.0, guarded=True, words="")
+                return
+            cueing = self.clock() < self._cue_until  # a listening sound plays: its echo isn't the owner going on
+            event = self.detector.frame(level(frame), guarded=audible or cueing, words=self._partial)
             if self._hearing is None:
                 self._preroll.append(frame)
-                if event == "start":  # talking over Qwen stops it only once the words say so (_decide)
-                    self._begin_hearing(barge=speaking or self._thinking())
+                if event == "start":  # talking over Qwen holds it at once; the words then decide (_decide)
+                    self._begin_hearing(barge=self._busy_speaking() or self._thinking())
+                    if self._hearing is not None and self._barge and audible:
+                        self._pause()
                 return
             self._hearing.add(frame)
             if len(self._turn_pcm) < self._most_bytes:
                 self._turn_pcm += frame
             self._heard_ms += FRAME_MS
+            if self._barge and self._paused_at is not None and not self._committed \
+                    and self._heard_ms >= BARGE_COMMIT_MS:
+                self._commit_barge()
+                if self._hearing is None:  # not the owner's voice: Qwen went on, and this is dropped
+                    return
             if self._heard_ms % self.partial_every_ms == 0:
                 self._show_partial()
+            if event == "":
+                self._settle()
             if event == "pause":
                 finished = self._turn_finished()
                 if finished:
@@ -430,8 +566,50 @@ class AudioSession:
                     self._end_hearing()
                 elif finished is False:
                     self.detector.veto()
+                    self._maybe_cue()
             elif event == "end":
                 self._end_hearing()
+
+    def _settle(self) -> None:
+        """Eager recognition (decision 48): SETTLE_MS into a pause after some speech, the turn so far starts being
+        recognized, so the words are ready the moment Smart Turn or the silence ends the turn; speaking again drops
+        that, and the next pause starts it again. Recognizers that already stream (Parakeet on the GPU) need none."""
+        if not self._voice("eager_recognition", False):  # a trial, off unless asked for (decision 52)
+            return
+        quiet = self.detector.quiet_ms
+        if quiet == 0:
+            if self._settled:
+                self._settled = False
+                unsettle = getattr(self._hearing, "unsettle", None)
+                if callable(unsettle):
+                    unsettle()
+            return
+        if not self._settled and quiet >= SETTLE_MS and self.detector.spoken_ms >= self.detector.min_speech_ms:
+            settle = getattr(self._hearing, "settle", None)
+            if callable(settle):
+                self._settled = True
+                settle()
+
+    def _maybe_cue(self) -> None:
+        """Now and then a soft \"uh-huh\" while the owner thinks aloud (decision 50): Smart Turn has just said they
+        aren't finished, they've been talking a while, the turn is for Qwen (in the conversation, or its words
+        showed the name), nothing of Qwen's plays, and the last one wasn't recent. Only for an app that plays
+        them, with voice.listening_sounds on."""
+        if not self._voice("listening_sounds", False) or "cue" not in self._features:
+            return
+        if self._barge or not (self._conversation or self._shown) or self._busy_speaking():
+            return
+        now = self.clock()
+        if self.detector.spoken_ms < CUE_AFTER_MS or now - self._cue_at < CUE_EVERY_SECONDS:
+            return
+        make = getattr(self.server, "cue_audio", None)
+        audio = make() if callable(make) else None
+        if not audio:
+            return
+        self._cue_at, self._cue_until = now, now + float(self.server.seconds_of(audio))
+        with self._send_lock:
+            self._safe_send({"type": "cue", "id": 0, "audio": True})
+            self._safe_send(audio)
 
     def _turn_finished(self) -> bool | None:
         """Smart Turn's view of the turn so far: True (answer now), False (wait longer), None (can't tell). A long
@@ -454,8 +632,11 @@ class AudioSession:
             log.exception("Recognizing a turn couldn't start")
             self.detector.in_turn = False
             return
-        self._heard_ms, self._partial, self._shown = 0, "", False
+        self._heard_ms, self._partial, self._shown, self._settled = 0, "", False, False
         self._barge, self._conversation = barge, self._in_conversation()  # judged as the turn began
+        self._short, self._sessioned = self._in_short_window(), self._session_open()
+        self._over_voice = barge and self._busy_speaking()
+        self._barge_reply, self._committed = self._over_voice and self._answering(), False
         self._continuing = self._continues()
         if self._continuing is not None:
             self._conversation = True  # the owner is finishing what they asked: their words show at once
@@ -485,26 +666,44 @@ class AudioSession:
             self._send({"type": "heard", "text": partial, "final": False})
 
     def _end_hearing(self) -> None:
+        """The owner's turn is over: decide what it was. However that goes, a voice held for it doesn't stay held:
+        what stopped Qwen sent a stop, and anything else lets it go on where it paused (decision 45)."""
+        try:
+            self._turn_ended()
+        finally:
+            self._committed = False
+            if self._paused_at is not None:
+                self._resume()
+
+    def _turn_ended(self) -> None:
         hearing, self._hearing = self._hearing, None
         audio, self._turn_pcm = bytes(self._turn_pcm), bytearray()
         barge, conversation = self._barge, self._conversation
         continuing, self._continuing = self._continuing, None
-        if continuing is None and not conversation and not barge and self._heard_ms < self.shortest_ms:
+        if (continuing is None and not conversation and not barge and self._heard_ms < self.shortest_ms
+                and not self._owner_window_open()):  # a quick "yes" minutes into a conversation isn't a knock
             hearing.cancel()
             self._dismiss()
             return
         began = self.clock()
+        speaker = self._check_speaker(audio) if self._wants_speaker(barge, conversation) else (lambda: "unknown")
         try:
             text = hearing.finish()
         except Exception:
             log.exception("Recognizing a turn failed")
             text = ""
         if continuing is not None:
-            self._continue(continuing, text, audio, barge=barge, recognized_ms=(self.clock() - began) * 1000)
+            self._continue(continuing, text, audio, barge=barge, recognized_ms=(self.clock() - began) * 1000,
+                           speaker=speaker())
             return
-        kind = self._decide(text, conversation=conversation, barge=barge)
+        kind = self._decide(text, conversation=conversation or self._barge_reply, barge=barge, speaker=speaker())
+        if barge:
+            log.info("Talk-over while Qwen %s: %s.", "spoke" if self._over_voice else "thought", kind)
         if kind == "ignore":
             self._dismiss(text)
+            return
+        if kind == "resume":  # a "mm-hm" over Qwen: it goes on (_end_hearing resumes it)
+            self._dismiss()
             return
         if kind in ("named", "wake"):
             self._learn(text)
@@ -537,17 +736,20 @@ class AudioSession:
             self._noted_interruption()
             self._interrupt()
         self._start_turn(text, recognized_ms=(self.clock() - began) * 1000, audio=audio,
-                         follow_up=kind == "follow_up")
+                         follow_up=kind == "follow_up", session=kind == "follow_up" and self._sessioned)
 
-    def _decide(self, text: str, *, conversation: bool, barge: bool) -> str:
+    def _decide(self, text: str, *, conversation: bool, barge: bool, speaker: str = "unknown") -> str:
         """What a heard turn is: "named" (answer it), "follow_up" (in an open conversation, without the name: the
         brain answers unless it isn't for Qwen), "stop", "wake" (the name alone), or "ignore"."""
         text = text.strip()
         if not text:
             return "ignore"
         addressing = self._addressing()
-        if barge and addressing.echo(text, self._recent):
+        if barge and addressing.echo(text, self._echo_forms()):
             return "ignore"  # Qwen's own voice, heard back through the speakers
+        if barge and self._over_voice and speaker != "owner" \
+                and addressing.echo(text, self._echo_forms(), fragment=True):
+            return "ignore"  # every word is in what it was just saying: its own voice, even "one sec" (decision 53)
         rest = addressing.named(text)
         if rest is not None:
             if addressing.is_end(rest):
@@ -562,16 +764,34 @@ class AudioSession:
         if (barge or conversation) and addressing.is_stop(text):
             return "stop"
         if barge:
-            return "ignore"
+            return self._talked_over(text, conversation=conversation, speaker=speaker)
         needs_name = bool(self._voice("needs_name", True))
         if needs_name and addressing.mentioned(text):  # the name as an aside: the brain may find it wasn't for Qwen
             return "follow_up"
         if conversation:
+            if speaker == "other" and not self._short:  # someone else, in a session only the owner holds open
+                return "ignore"
             return "follow_up" if needs_name else "named"
+        if needs_name and speaker != "other" and self._owner_window_open():  # the owner going on, minutes later
+            return "follow_up"
         lifecycle = getattr(self.server, "lifecycle", None)
         if not needs_name and lifecycle is not None and lifecycle.state == "awake":
             return "named"
         return "ignore"
+
+    def _talked_over(self, text: str, *, conversation: bool, speaker: str = "unknown") -> str:
+        """What the owner said over Qwen means (decision 45), once it isn't its own voice, its name, or a stop. A
+        "mm-hm" lets it go on ("resume"), unless it was just asking something, when "yes" is an answer. A voice that
+        isn't the owner's lets it go on too. In the conversation, anything else interrupts, as a follow-up the brain
+        may find wasn't for it; outside one (an announcement playing), nothing changes. With voice.barge_in: words,
+        only the name or a stop ever counts, as before."""
+        if self._barge_policy() == "words" or not self._over_voice:  # while it only thinks, decision 40 decides
+            return "ignore"
+        if Addressing.is_backchannel(text) and not self._asking():
+            return "resume"
+        if speaker == "other" or not conversation:
+            return "ignore"
+        return "follow_up" if bool(self._voice("needs_name", True)) else "named"
 
     def _learn(self, text: str) -> None:
         """A call by name just after one that wasn't heard as a call, saying the same thing ("hey owen, what's the
@@ -605,12 +825,21 @@ class AudioSession:
             return asked
         return None
 
-    def _continue(self, asked: _Asked, text: str, audio: bytes, *, barge: bool, recognized_ms: float) -> None:
+    def _continue(self, asked: _Asked, text: str, audio: bytes, *, barge: bool, recognized_ms: float,
+                  speaker: str = "unknown") -> None:
         """More of the owner's turn, heard after it ended: answered together with it (see the module)."""
         addressing = self._addressing()
         words = " ".join(text.split())
-        if barge and (not words or addressing.echo(words, self._recent)):
+        if barge and (not words or addressing.echo(words, self._echo_forms())):
             self._dismiss(text)  # Qwen's own voice, or a sound: it carries on
+            return
+        if barge and self._over_voice and speaker != "owner" \
+                and addressing.echo(words, self._echo_forms(), fragment=True):
+            log.info("A fragment of Qwen's own voice, heard just after the turn; it carries on.")
+            self._dismiss(text)  # found live (decisions 52, 53): this restarted or stopped the answer
+            return
+        if barge and self._barge_policy() != "words" and addressing.is_backchannel(words) and not self._asking():
+            self._dismiss()  # "great" just as Qwen began answering: a listener's word, not more of the request
             return
         if not words:  # a cough or a click while it thought: the turn goes on as it was
             self._start_turn(asked.text, audio=asked.audio, follow_up=asked.follow_up, continues=asked.text)
@@ -639,7 +868,7 @@ class AudioSession:
         if barge:
             self._interrupt(superseded=True)
         self._start_turn(merged, recognized_ms=recognized_ms, audio=asked.audio + audio, follow_up=asked.follow_up,
-                         continues=asked.text)
+                         continues=asked.text, session=asked.session)
 
     def _noted_interruption(self) -> None:
         interrupted = getattr(self.server, "interrupted", None)
@@ -649,7 +878,7 @@ class AudioSession:
     def _end_conversation(self) -> None:
         """"Never mind": stop talking, forget a greeting not yet said, and wait for the name again."""
         self._interrupt()
-        self._listen_until = 0.0
+        self._listen_until = self._owner_until = self._session_until = 0.0
         self._waiting = deque(item for item in self._waiting if item[1].kind != "listen")
         log.info("The owner ended the conversation.")
         over = getattr(self.server, "conversation_over", None)
@@ -675,11 +904,11 @@ class AudioSession:
 
     # The turn ----------------------------------------------------------------------------------------------------
     def _start_turn(self, text: str, *, recognized_ms: float | None = None, typed: bool = False,
-                    audio: bytes = b"", follow_up: bool = False, continues: str = "") -> None:
+                    audio: bytes = b"", follow_up: bool = False, continues: str = "", session: bool = False) -> None:
         """Answer a turn. ``continues``: the turn it goes on with, which it replaces (decision 40)."""
         self._cancel_turn()
         cancel = threading.Event()
-        asked = _Asked(text, audio, follow_up, typed, self.clock())
+        asked = _Asked(text, audio, follow_up, typed, self.clock(), session=session)
         worker = threading.Thread(target=self._answer, args=(text, cancel, recognized_ms, typed, audio, follow_up),
                                   kwargs={"asked": asked, "continues": continues}, name="audio-turn", daemon=True)
         self._turn = (worker, cancel)
@@ -696,10 +925,22 @@ class AudioSession:
             options["audio"] = audio
         if follow_up:
             options["follow_up"] = True
+            if asked is not None and asked.session:
+                options["session"] = True
         if continues:
             options["continues"] = continues
         events = self.server.converse_stream(text, **options)
         spoke = ended = False
+        if bool(self._voice("steady_pace", False)):
+            feed = _Feed(events, cancel)
+            try:
+                spoke, ended = self._paced(feed, cancel, asked)
+            except Exception:
+                log.exception("A turn on the audio stream failed")
+            finally:
+                feed.close()
+            self._answered(cancel, spoke=spoke, ended=ended)
+            return
         try:
             for event in events:
                 if cancel.is_set():
@@ -723,40 +964,229 @@ class AudioSession:
             log.exception("A turn on the audio stream failed")
         finally:
             events.close()
+        self._answered(cancel, spoke=spoke, ended=ended)
+
+    def _paced(self, feed: _Feed, cancel: threading.Event, asked: _Asked | None) -> tuple[bool, bool]:
+        """An answer's events in order, its words said at a steady pace (decision 58): what has already arrived is
+        said together, as much as the voice can make before what plays ends; a first clause waits a moment for the
+        rest of its sentence when the voice is slow. Returns whether anything was said, and whether the brain
+        ended the conversation."""
+        spoke = ended = False
+        texts: list[str] = []
+        while not cancel.is_set():
+            if not texts:
+                event = feed.next()
+                if event is None:
+                    break
+                kind = event.get("type")
+                if kind == "say":
+                    texts.append(str(event["text"]))
+                elif kind == "reply":
+                    self._send({"type": "reply", "say": event["say"], "show": event["show"]})
+                    texts.extend(_sentences(event["say"]))
+                elif kind == "silent":  # heard in the conversation, but not meant for Qwen
+                    self._send({"type": "heard", "text": "", "final": True})
+                elif kind == "done":
+                    ended = bool(event.get("ended"))
+                    self._send({"type": "done", "timing": event["timing"], "follow_up": event["follow_up"]})
+                continue
+            feed.gather(texts)
+            if len(texts) == 1 and not ends_sentence(texts[0]) and self._pacer.slow():
+                feed.gather(texts, wait=CLAUSE_HOLD)
+            count = self._pacer.take(texts, max(0.0, self._playing_until - self.clock()))
+            chunk, texts = " ".join(texts[:count]), texts[count:]
+            due = self._playing_until
+            if self._speak(chunk, cancel) is not None:
+                late = self.clock() - due
+                if spoke and due > 0 and late > LATE_SECONDS:
+                    log.info("Qwen's voice paused %.0f ms between sentences (the voice takes %.2f s a second).",
+                             late * 1000, self._pacer.rtf)
+                spoke = True
+                if asked is not None:
+                    asked.spoke = True  # its answer has begun: talking now is talking over it
+        return spoke, ended
+
+    def _answered(self, cancel: threading.Event, *, spoke: bool, ended: bool) -> None:
+        """After an answer: the conversation closes if the brain ended it, and stays open a while if Qwen spoke."""
         with self._lock:
             if ended:  # the brain closed the conversation (end_conversation, take_a_break)
-                self._listen_until = 0.0
+                self._listen_until = self._owner_until = self._session_until = 0.0
             elif spoke and not cancel.is_set():  # the conversation stays open a few seconds after Qwen speaks,
                 asked_back = bool(self._recent) and self._recent[-1].rstrip().endswith("?")  # longer after a question
                 linger = self._follow_up() * (2 if asked_back else 1)
                 self._listen_until = max(self._listen_until, max(self._playing_until, self.clock()) + linger)
+                owner = float(self._voice("conversation_seconds", 0.0) or 0.0)
+                self._owner_until = max(self._owner_until, max(self._playing_until, self.clock()) + owner)
+                self._open_session(max(self._playing_until, self.clock()))
             if not cancel.is_set() and self._hearing is None:
                 self._set_state("speaking" if self._busy_speaking() else self._idle_state())
 
     def _speak(self, sentence: str, cancel: threading.Event) -> tuple[int, float] | None:
-        """Voice one sentence and send it; returns its number and how long it plays, or ``None`` when cancelled."""
+        """Voice one sentence and send it; returns its number and how long it plays, or ``None`` when cancelled (or
+        when nothing in it is a word). With steady pace, its audio's silences are trimmed and a person's pause is
+        added after it (decision 58)."""
+        sentence = for_speech(sentence)  # only words: no tags, links, or markup (decision 57)
+        if not any(character.isalnum() for character in sentence):
+            return None
+        began = time.monotonic()
         audio = self.server.voice(sentence)
         if cancel.is_set():
             return None
+        if audio is not None and bool(self._voice("steady_pace", False)):
+            self._pacer.record(sentence, float(self.server.seconds_of(audio)), time.monotonic() - began)
+            audio = tidy(audio, pause_after(sentence))
         self._set_state("speaking")
         seconds = self.server.seconds_of(audio) if audio is not None else len(sentence.split()) / 2.5
         with self._lock:
             # Before it's sent: the app's "played" can come back at once, and must not be undone by this.
             self._playing_until = max(self._playing_until, self.clock()) + seconds
         self._recent.append(sentence)
+        spoken_form = getattr(self.server, "pronounce", None)
+        if callable(spoken_form):
+            try:
+                self._spoken_forms.append(str(spoken_form(sentence)))
+            except Exception:
+                log.debug("The spoken form of a sentence couldn't be made", exc_info=True)
         with self._send_lock:
             self._sentence += 1
             number = self._sentence
+            self._said.append((number, sentence, cancel))
             self._safe_send({"type": "say", "id": number, "text": sentence, "audio": audio is not None})
             if audio is not None:
                 self._safe_send(audio)
         return number, seconds
 
     def _interrupt(self, *, superseded: bool = False) -> None:
-        """The owner talked over Qwen, or pressed Stop: the turn stops, and the app stops playing at once."""
+        """The owner talked over Qwen, or pressed Stop: the turn stops, and the app stops playing at once (which
+        drops anything held, too). Unless a fuller turn replaces it, the brain is told what the owner heard of the
+        answer before it stopped (decision 46)."""
+        if not superseded and self._turn is not None:
+            self._tell_heard(self._turn[1])
         self._cancel_turn(superseded=superseded)
         self._playing_until = 0.0
+        self._paused_at = None
         self._send({"type": "stop"})
+
+    def _tell_heard(self, cancel: threading.Event) -> None:
+        """What the owner heard of the turn ``cancel`` belongs to, as it's cut off: the sentences the app reported
+        played (read now, before the stop makes it report the rest), and the one it was partway through. Nothing
+        when it had all been heard."""
+        said = [(number, text) for number, text, owner in self._said if owner is cancel]
+        unheard = [text for number, text in said if number > self._played]
+        if not unheard:
+            return
+        heard = [text for number, text in said if number <= self._played]
+        partly = unheard[0] if self._busy_speaking() else ""
+        tell = getattr(self.server, "heard_only", None)
+        if callable(tell):
+            try:
+                tell(cancel, heard, partly)
+            except Exception:
+                log.exception("Telling the brain what was heard of an answer failed")
+
+    # Talking over Qwen (decision 45) ----------------------------------------------------------------------------
+    def _barge_policy(self) -> str:
+        """words (only the name or a stop), listen (decided on the words, Qwen talking on), or pause (held at once)."""
+        policy = str(self._voice("barge_in", "words"))
+        return policy if policy in ("words", "listen", "pause") else "words"
+
+    def _echo_forms(self) -> list[str]:
+        """What Qwen just said, as written and as its voice said it, to know its own voice heard back."""
+        return [*self._recent, *self._spoken_forms]
+
+    def _pause(self) -> None:
+        """Hold Qwen's voice where it is, the moment the owner talks over it, as a person would stop mid-word to
+        listen; only with an app that can, and with voice.barge_in: pause."""
+        if self._paused_at is not None or self._barge_policy() != "pause" or "pause" not in self._features:
+            return
+        self._paused_at = self.clock()
+        log.info("Holding Qwen's voice: something is being said over it.")
+        self._send({"type": "pause"})
+
+    def _resume(self) -> None:
+        """Let a held voice go on. What was left of it plays later than planned by the time it was held."""
+        if self._paused_at is None:
+            return
+        held = max(0.0, self.clock() - self._paused_at)
+        self._paused_at = None
+        if self._playing_until:
+            self._playing_until += held
+        self._send({"type": "resume"})
+
+    def _commit_barge(self) -> None:
+        """Two seconds of talking over Qwen is an interruption, not a remark: in the conversation Qwen stops now,
+        rather than when they finish, and hears the rest as their turn. Over an announcement it just stays held
+        until their words decide."""
+        self._committed = True
+        if not (self._barge_reply or self._in_conversation()):
+            return
+        if self._owner_enrolled() and self._check_speaker(bytes(self._turn_pcm))() == "other":
+            self._hearing.cancel()  # the TV, someone else: Qwen goes on, and this is dropped
+            self._hearing = None
+            self.detector.finish()
+            self._dismiss()
+            self._resume()
+            return
+        self._noted_interruption()
+        self._interrupt()
+        self._barge, self._conversation = False, True
+        self._set_state("hearing")
+
+    def _release_stale_hold(self) -> None:
+        """A voice held with no turn left to decide it (a fault somewhere) goes on rather than stay held."""
+        if (self._paused_at is not None and self._hearing is None
+                and self.clock() - self._paused_at > PAUSE_MOST_SECONDS):
+            log.warning("Qwen's voice was held with nothing to decide it; it goes on.")
+            self._resume()
+
+    # Telling the owner's voice (decision 47) --------------------------------------------------------------------
+    def _owner_enrolled(self) -> bool:
+        return bool(getattr(self.server, "owner_enrolled", lambda: False)())
+
+    def _owner_window_open(self) -> bool:
+        """The owner's own voice may go on without the name: a voiceprint to tell it by, minutes since the
+        conversation's last exchange, Qwen awake, and no break asked for."""
+        if self.clock() >= self._owner_until or self._resting() or not self._owner_enrolled():
+            return False
+        lifecycle = getattr(self.server, "lifecycle", None)
+        return lifecycle is None or str(lifecycle.state) == "awake"
+
+    def _wants_speaker(self, barge: bool, conversation: bool) -> bool:
+        """Whether this turn's voice matters: talk over Qwen's answer (the TV mustn't stop it), or a turn that
+        only the owner's voice would let in (past the few seconds anyone may go on)."""
+        if not self._owner_enrolled():
+            return False
+        if barge:
+            return self._over_voice
+        if conversation:
+            return not self._short  # let in by the session alone: the TV mustn't be (decision 54)
+        return self._owner_window_open()
+
+    def _check_speaker(self, audio: bytes) -> Callable[[], str]:
+        """Start telling whose voice ``audio`` is, beside recognition, so it costs no time; the result is a call
+        that waits briefly for it (\"unknown\" if it can't say in time)."""
+        found = ["unknown"]
+        match = getattr(self.server, "speaker_match", None)
+        if not callable(match) or not audio:
+            return lambda: "unknown"
+
+        def work() -> None:
+            try:
+                found[0] = str(match(audio))
+            except Exception:
+                log.exception("Telling whose voice a turn was failed")
+
+        thread = threading.Thread(target=work, name="speaker-check", daemon=True)
+        thread.start()
+
+        def result() -> str:
+            thread.join(SPEAKER_WAIT_SECONDS)
+            return found[0]
+        return result
+
+    def _asking(self) -> bool:
+        """Qwen's latest sentence asked something: a "yes" now answers it rather than urging it on."""
+        return bool(self._recent) and self._recent[-1].rstrip().endswith("?")
 
     def _cancel_turn(self, *, superseded: bool = False) -> None:
         """Stop the answer being made. ``superseded``: a fuller version of the turn replaces it, so the brain keeps
@@ -775,6 +1205,12 @@ class AudioSession:
             try:
                 reports = self._take_events()
                 with self._lock:
+                    if self._live():
+                        self._enter_live()
+                    elif self._was_live:  # Live mode handed the microphone back
+                        self._was_live = False
+                        self._set_state(self._idle_state())
+                    self._release_stale_hold()
                     reports += self._finish_saying()
                     self._say_next()
                     if self._hearing is None and not self._busy():
@@ -807,7 +1243,7 @@ class AudioSession:
     def _say_next(self) -> None:
         """Start saying the next announcement, once nobody is talking and nothing else is being said."""
         if (not self._waiting or self._saying is not None or self._hearing is not None or self._busy()
-                or self.detector.in_turn or self._resting()):
+                or self.detector.in_turn or self._resting() or self._live()):
             return
         received, event = self._waiting.popleft()
         if self.clock() - received > self.stale_seconds:
@@ -846,6 +1282,8 @@ class AudioSession:
         listen = self._follow_up() if saying.event.follow_up else float(saying.event.listen or 0.0)
         if listen > 0:
             self._listen_until = max(self._listen_until, self.clock() + listen)
+        if saying.event.kind == "listen":  # "I'm listening": the owner asked to talk (decision 54)
+            self._open_session(self.clock())
         return reports
 
     def _report(self, event_id: int, state: str, seconds: float = 0.0) -> None:
@@ -863,15 +1301,67 @@ class AudioSession:
         return (self._turn is not None and self._turn[0].is_alive()) or self._busy_speaking()
 
     def _busy_speaking(self) -> bool:
-        return self.clock() < self._playing_until
+        """Qwen is in the middle of saying something: playing it, or holding it while the owner talks over it."""
+        return self._paused_at is not None or self.clock() < self._playing_until
+
+    def _audible(self) -> bool:
+        """Qwen's voice is coming out of the speakers right now (not held)."""
+        return self._paused_at is None and self.clock() < self._playing_until
+
+    def _answering(self) -> bool:
+        """An answer to the owner is being made or played, as opposed to an announcement or nothing."""
+        if self._turn is None:
+            return False
+        if self._saying is not None and self._saying.thread is self._turn[0]:
+            return False
+        return self._turn[0].is_alive() or self._busy_speaking()
 
     def _thinking(self) -> bool:
         """An answer is being made and nothing of it plays yet."""
         return self._turn is not None and self._turn[0].is_alive() and not self._busy_speaking()
 
     def _in_conversation(self) -> bool:
-        """A conversation is open (Qwen spoke a moment ago, asked something, or was just woken): no name needed."""
+        """A conversation is open (Qwen spoke a moment ago, asked something, was just woken, or the owner's session
+        is open): no name needed."""
+        return self._in_short_window() or self._session_open()
+
+    def _in_short_window(self) -> bool:
+        """The few seconds after Qwen speaks, when anyone may go on without the name (decision 28)."""
         return self.clock() < self._listen_until and not self._resting()
+
+    def _session_open(self) -> bool:
+        """Conversation mode (decision 54): once the owner has called Qwen (by name, the wake phrase, or a tap on
+        the orb), everything said is for it, like a call, until they end it or nothing is said to it for
+        voice.session_quiet_seconds. Not during a break, nor while Qwen dozes."""
+        if self.clock() >= self._session_until or self._resting():
+            return False
+        lifecycle = getattr(self.server, "lifecycle", None)
+        return lifecycle is None or str(lifecycle.state) == "awake"
+
+    def _open_session(self, start: float) -> None:
+        if bool(self._voice("conversation_mode", False)):
+            quiet = float(self._voice("session_quiet_seconds", 90.0))
+            self._session_until = max(self._session_until, start + quiet)
+
+    def _live(self) -> bool:
+        """Live mode has the microphone and speakers (decision 55)."""
+        try:
+            return bool(getattr(self.server, "live_active", lambda: False)())
+        except Exception:
+            return False
+
+    def _enter_live(self) -> None:
+        """Live mode took over: what Qwen was hearing or saying here stops, once, and the orb shows live."""
+        if self._was_live:
+            return
+        self._was_live = True
+        if self._hearing is not None:
+            self._hearing.cancel()
+            self._hearing = None
+        self.detector.in_turn = False
+        self._interrupt()
+        self._listen_until = self._owner_until = self._session_until = 0.0
+        self._set_state("live")
 
     def _resting(self) -> bool:
         """A break the owner asked for ("take five"): only the name counts, and announcements wait."""
@@ -881,7 +1371,9 @@ class AudioSession:
         return bool(getattr(self.server, "brain_warm", lambda: True)())
 
     def _idle_state(self) -> str:
-        if self._in_conversation():
+        if self._live():
+            return "live"
+        if self._in_conversation() or self._owner_window_open():
             return "listening"
         lifecycle = getattr(self.server, "lifecycle", None)
         state = str(lifecycle.state) if lifecycle is not None else "awake"

@@ -197,6 +197,7 @@ public struct PersonaInfo: Decodable, Equatable, Identifiable {
     public var grow: Bool?
     public var changes: [TraitChange]?
     public var notes: [String: String]?
+    public var orb: OrbLook?  // how its orb looks (decision 59); an older core sends none
     public var id: String { slug }
 }
 

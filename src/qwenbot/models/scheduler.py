@@ -85,6 +85,10 @@ class Scheduler:
         self._measured: dict[str, float] = {}
         self._presence_since = clock()
         self.problems: dict[str, str] = {}
+        # Decision 51: how long each role may sit idle before it's unloaded (``idle_unload`` for the rest), and
+        # whether something still needs a role though it's idle (a project running keeps Glimmer).
+        self.idle_after: dict[str, float] = {}
+        self.keep: Callable[[str], bool] | None = None
 
     # Sizes ----------------------------------------------------------------------------------------------------------
     def size(self, role: str) -> float:
@@ -160,7 +164,10 @@ class Scheduler:
                     continue
                 idle = now - self._last_used[role]
                 away = self.presence != "awake" and now - self._presence_since >= self.brain_doze_grace
-                if idle >= self.idle_unload or (role == "brain" and away and idle >= self.brain_doze_grace):
+                if role != "brain" and self._kept(role):
+                    continue
+                limit = self.idle_after.get(role, self.idle_unload)
+                if idle >= limit or (role == "brain" and away and idle >= self.brain_doze_grace):
                     victims.append(role)
             self._loaded.difference_update(victims)
         for role in victims:
@@ -170,6 +177,13 @@ class Scheduler:
             with self._cv:
                 self._cv.notify_all()
         return victims
+
+    def _kept(self, role: str) -> bool:
+        try:
+            return bool(self.keep(role)) if self.keep is not None else False
+        except Exception:
+            log.exception("Asking whether the %s is still needed failed; it may unload.", role)
+            return False
 
     def unload_all(self) -> None:
         with self._cv:

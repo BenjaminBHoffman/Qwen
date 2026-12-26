@@ -14,6 +14,7 @@ final class StreamMessagesTests: XCTestCase {
         XCTAssertEqual(hello["rate"] as? Int, 16_000)
         XCTAssertEqual(hello["format"] as? String, "s16le")
         XCTAssertEqual(hello["channels"] as? Int, 1)
+        XCTAssertEqual(hello["features"] as? [String], ["pause", "cue"], "what the core may send this app")
         XCTAssertEqual(try object(StreamMessages.played(3))["id"] as? Int, 3)
         XCTAssertEqual(try object(StreamMessages.ack(12))["type"] as? String, "ack")
         XCTAssertEqual(try object(StreamMessages.text("what's the weather"))["text"] as? String, "what's the weather")
@@ -30,6 +31,9 @@ final class StreamMessagesTests: XCTestCase {
         XCTAssertEqual(StreamMessages.decode("{\"type\": \"reply\", \"say\": \"a\", \"show\": \"b\"}"),
                        .reply(say: "a", show: "b"))
         XCTAssertEqual(StreamMessages.decode("{\"type\": \"stop\"}"), .stop)
+        XCTAssertEqual(StreamMessages.decode("{\"type\": \"pause\"}"), .pause)
+        XCTAssertEqual(StreamMessages.decode("{\"type\": \"resume\"}"), .resume)
+        XCTAssertEqual(StreamMessages.decode("{\"type\": \"cue\", \"id\": 0, \"audio\": true}"), .cue(id: 0))
         XCTAssertEqual(StreamMessages.decode("{\"type\": \"done\", \"timing\": {}, \"follow_up\": true}"),
                        .done(followUp: true))
         let event = "{\"type\": \"event\", \"id\": 9, \"say\": \"Rain at 4.\", \"show\": \"\", \"kind\": \"done\", "
@@ -52,5 +56,13 @@ final class StreamMessagesTests: XCTestCase {
         XCTAssertNil(assembler.take(.say(id: 3, text: "Three.", audio: true)))
         XCTAssertNil(assembler.take(.stop))
         XCTAssertNil(assembler.take(audio: Data([4])), "a stop drops the sentence still waiting for its audio")
+    }
+
+    func testAListeningSoundIsPairedWithItsWavAndMarked() {
+        var assembler = SentenceAssembler()
+        XCTAssertNil(assembler.take(.cue(id: 0)))
+        XCTAssertEqual(assembler.take(audio: Data([5])), Sentence(id: 0, text: "", wav: Data([5]), cue: true))
+        XCTAssertNil(assembler.take(.say(id: 4, text: "Four.", audio: true)))
+        XCTAssertEqual(assembler.take(audio: Data([6]))?.cue, false, "a sentence is never taken for a cue")
     }
 }

@@ -32,7 +32,7 @@ from .http import HttpError, Request, Response, Router, Server
 log = logging.getLogger(__name__)
 
 EDITABLE = {"name", "wake_phrase", "corner", "noca.mac_approval", "lifecycle.doze_after_minutes",
-            "lifecycle.sleep_after_minutes", "lifecycle.work_on_battery", "work.deliver_to", "models.budget_gb",
+            "lifecycle.sleep_after_minutes", "lifecycle.battery_floor_percent", "work.deliver_to", "models.budget_gb",
             "voice.speech_rate", "voice.wake_threshold", "remote.enabled"}
 
 
@@ -72,6 +72,8 @@ class Api:
             ("POST", "/api/wake", self.wake), ("POST", "/api/doze", self.doze), ("POST", "/api/sleep", self.sleep),
             ("GET", "/api/speaking", self.speaking),
             ("POST", "/api/say", self.say),
+            ("GET", "/api/live", self.live_status), ("POST", "/api/live", self.set_live),
+            ("POST", "/api/live/ask", self.live_ask),
             ("GET", "/api/projects", self.projects), ("POST", "/api/projects", self.new_project),
             ("GET", "/api/projects/<pid>", self.project),
             ("POST", "/api/projects/<pid>/<action>", self.project_action),
@@ -169,6 +171,22 @@ class Api:
         if not text:
             raise HttpError(400, "Say something first.")
         return {"reply": self.core.reply(text, spoken=False)}  # recorded in the Chat tab, as a typed turn
+
+    # Live mode (decision 55) --------------------------------------------------------------------------------------
+    def live_status(self, request: Request) -> dict[str, Any]:
+        return self.core.live.status()
+
+    def set_live(self, request: Request) -> dict[str, Any]:
+        body = request.json()
+        if "on" not in body:  # just asking how it is
+            return self.core.live.status()
+        return {"said": self.core.set_live(bool(body.get("on"))), **self.core.live.status()}
+
+    def live_ask(self, request: Request) -> dict[str, Any]:
+        text = str(request.json().get("text") or "").strip()
+        if not text:
+            raise HttpError(400, "Ask something first.")
+        return {"reply": self.core.live_ask(text[:2000])}
 
     # Projects ---------------------------------------------------------------------------------------------------
     def projects(self, request: Request) -> list[dict[str, Any]]:

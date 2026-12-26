@@ -37,6 +37,12 @@ STOPS = ("stop", "wait", "cancel", "be quiet", "quiet", "shush", "shut up", "hol
 ENDS = ("never mind", "nevermind", "forget it", "forget about it", "cancel that", "that's all", "that's it",
         "no thanks", "nothing", "all good", "i'm good", "we're done", "bye", "goodbye", "nothing else")
 WAKES = ("", "wake up", "wake", "you there", "are you there")
+# What a listener says to show they're following, not to take the floor (decision 45): said over Qwen, it goes on.
+# Recognition writes these many ways ("Mm-hmm.", "mhm", "Uh huh"), so words are compared without punctuation.
+BACKCHANNELS = frozenset({"yeah", "yep", "yup", "yes", "ya", "mm", "mmm", "hmm", "hm", "mhm", "mmhmm", "mmhm",
+                          "mm hmm", "mm hm", "uh huh", "uhhuh", "uh hum", "okay", "ok", "kay", "right", "sure",
+                          "got it", "i see", "cool", "nice", "wow", "oh", "ah", "aha", "true", "exactly",
+                          "totally", "ha", "haha", "hah", "lol", "great", "perfect", "alright", "all right"})
 _SENTENCE = re.compile(r"(?<=[.!?])\s+")
 _WORDS = re.compile(r"[a-z0-9']+")
 
@@ -122,16 +128,42 @@ class Addressing:
         return any(f" {phrase} " in said for phrase in STOPS)
 
     @staticmethod
+    def is_backchannel(text: str) -> bool:
+        """A listener's "mm-hm", "yeah, right", "oh nice": at most three words, every one of them (or each pair, as
+        in "uh huh") a way of saying "go on". Anything with more to it ("yeah, but the blue one") isn't."""
+        words = _WORDS.findall(text.lower().replace("-", " "))
+        if not 1 <= len(words) <= 3:
+            return False
+        index = 0
+        while index < len(words):
+            pair = " ".join(words[index:index + 2])
+            if index + 1 < len(words) and pair in BACKCHANNELS:
+                index += 2
+            elif words[index] in BACKCHANNELS:
+                index += 1
+            else:
+                return False
+        return True
+
+    @staticmethod
     def is_wake(rest: str) -> bool:
         """The name alone, or "wake up": answered with "I'm listening.", as the wake phrase is."""
         return " ".join(_WORDS.findall(rest.lower())) in WAKES
 
     @staticmethod
-    def echo(text: str, spoken: Iterable[str]) -> bool:
+    def echo(text: str, spoken: Iterable[str], *, fragment: bool = False) -> bool:
         """Whether ``text`` is mostly words Qwen just said: its own voice, heard back through the speakers. That's a
         sentence much like one it said, or five words or more nearly all from what it said, which is a part of a long
-        sentence heard back. A short reply that echoes its words ("yes, make it blue") is the owner's."""
+        sentence heard back. A short reply that echoes its words ("yes, make it blue") is the owner's.
+
+        With ``fragment``, for speech that began over Qwen's voice: up to six words, every one of them in a sentence
+        it just said, are its own voice too (decision 52). Found live: holding Qwen's voice cut its echo to a word or
+        three ("I'm", "It's 44"), which the rules above don't catch, and Qwen took them for the owner going on."""
         heard = set(_WORDS.findall(text.lower()))
+        spoken = list(spoken)
+        if fragment and 1 <= len(heard) <= 6:
+            if any(heard <= set(_WORDS.findall(sentence.lower())) for sentence in spoken):
+                return True
         if len(heard) < 2:
             return False
         everything: set[str] = set()

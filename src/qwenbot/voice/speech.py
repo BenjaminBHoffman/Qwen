@@ -240,6 +240,7 @@ class TurnAudio:
     (decision 40). A glance never holds up the turn, and one still running when the turn ends is ignored."""
 
     first_peek_seconds = 1.5
+    settle_wait = 4.0  # how long ``finish`` waits for the recognition started at the pause before starting over
 
     def __init__(self, transcribe: Callable[[bytes, str], str], *, most_seconds: float = 300,
                  peek: Callable[[bytes], str] | None = None) -> None:
@@ -251,6 +252,10 @@ class TurnAudio:
         self._peeking = self._done = False
         self._latest = ""
         self._lock = threading.Lock()
+        self._settle_token = 0
+        self._settling = False
+        self._settled_text: str | None = None
+        self._settled_ready: threading.Event | None = None
 
     def add(self, pcm: bytes) -> None:
         if len(self._pcm) < self._most:
@@ -278,9 +283,51 @@ class TurnAudio:
         with self._lock:
             return self._latest
 
+    def settle(self) -> None:
+        """The owner paused (decision 48): recognize the turn so far now, in the background and with the quiet
+        recognizer (``peek``), so that if this pause ends the turn ``finish`` has its words at once instead of
+        starting then. Speaking again (``unsettle``) drops it; a failure or no words means ``finish`` starts over."""
+        if self._peek is None:
+            return
+        with self._lock:
+            if self._done or self._settling:  # one at a time: a backlog would hold up the turn's own recognition
+                return
+            self._settling = True
+            self._settle_token += 1
+            token, ready = self._settle_token, threading.Event()
+            self._settled_text, self._settled_ready = None, ready
+        threading.Thread(target=self._settle, args=(bytes(self._pcm), token, ready), name="turn-settle",
+                         daemon=True).start()
+
+    def _settle(self, pcm: bytes, token: int, ready: threading.Event) -> None:
+        try:
+            text = " ".join(str(self._peek(pcm_wav(pcm)) if self._peek is not None else "").split())
+        except Exception as exc:
+            log.debug("Recognizing the turn at a pause failed: %s", exc)
+            text = ""
+        with self._lock:
+            self._settling = False
+            if token == self._settle_token:
+                self._settled_text = text
+                if text and not self._done:
+                    self._latest = text
+        ready.set()
+
+    def unsettle(self) -> None:
+        """The owner went on after the pause: what was recognized then is no longer the whole turn."""
+        with self._lock:
+            self._settle_token += 1
+            self._settled_text, self._settled_ready = None, None
+
     def finish(self) -> str:
         with self._lock:
             self._done = True
+            ready, token = self._settled_ready, self._settle_token
+        if ready is not None and ready.wait(self.settle_wait):
+            with self._lock:
+                text = self._settled_text if token == self._settle_token else None
+            if text:  # the turn ended at the pause it was recognized at: nothing more to do
+                return text
         if not self._pcm:
             return ""
         return " ".join(self._transcribe(pcm_wav(bytes(self._pcm)), "audio/wav").split())

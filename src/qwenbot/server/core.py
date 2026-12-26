@@ -20,6 +20,7 @@ import io
 import logging
 import os
 import pwd
+import random
 import threading
 import time
 import wave
@@ -33,6 +34,8 @@ from ..agents.orchestrator import Orchestrator
 from ..agents.workspace import LiteTransport, Workspace
 from ..devices import Devices, key_from_authorization, key_from_cookie, login_allowed
 from ..home import Home
+from ..live import LiveMode
+from ..voice.speechtext import for_speech
 from ..lifecycle import Lifecycle
 from ..models import catalog
 from ..models.client import ModelClient
@@ -107,6 +110,10 @@ class Talk:
         self.core.conversation_over()
 
 
+LISTENING_SOUNDS = ("Uh-huh.", "Yeah.", "Right.", "Okay.")  # said softly while the owner thinks aloud (decision 50)
+CUE_GAIN = 0.6  # how loud, against the persona's own speech
+
+
 class Core:
     def __init__(self, home: Home | None = None, *, client: Any = None, servers: dict[str, Any] | None = None,
                  noca: Noca | None = None, transcriber: Any = "auto", speaker: Any = "auto") -> None:
@@ -115,8 +122,9 @@ class Core:
             try:
                 synced = settings_module.sync(self.home)
                 if synced.changed:
-                    log.info("Brought qwen.yaml up to date: added %s; removed %s.", ", ".join(synced.added) or "none",
-                             ", ".join(synced.removed) or "none")
+                    log.info("Brought qwen.yaml up to date: added %s; removed %s; back to safer defaults: %s.",
+                             ", ".join(synced.added) or "none", ", ".join(synced.removed) or "none",
+                             ", ".join(synced.revised) or "none")
             except settings_module.SettingsError as exc:
                 log.warning("%s", exc)
         self.settings = settings_module.load(self.home)
@@ -166,8 +174,8 @@ class Core:
                                          search=self._search, deliver=self._deliver, rules=self.rules.texts,
                                          lookup=self.lookup, activity=self.activity)
         self.runner = Runner(self.store, self.events, self.orchestrator, self.workspace_for,
-                             on_battery=lambda: bool(power.on_battery()),
-                             work_on_battery=lambda: self.settings.lifecycle.work_on_battery,
+                             low_battery=lambda: power.low_battery(self.settings.lifecycle.battery_floor_percent),
+                             floor=lambda: self.settings.lifecycle.battery_floor_percent,
                              power=power.PowerAssertion(), gate=self.gate, mac_workspace_for=self.mac_workspace_for)
         self.runner.activity = self.activity  # Mac commands light the orb's Mac structure
         self.personas = Personas(self.home)
@@ -184,7 +192,8 @@ class Core:
                            devices=self.devices_text, plugins=self.plugins, rules=self.rules, facts=self.facts,
                            lookup=self.lookup, journal=self.journal, activity=self.activity,
                            phrases=self.phrases, rest=self.rest, owner=self.owner, style=Talk(self),
-                           brain_ready=lambda: self.scheduler.status()["roles"]["brain"]["state"] == "loaded")
+                           brain_ready=lambda: self.scheduler.status()["roles"]["brain"]["state"] == "loaded",
+                           live=self.set_live)
         self.speech_server = SpeechServer(self.settings.voice.speech_server_port, self.home.log("speech-server"))
         self.transcriber = self._transcriber() if transcriber == "auto" else transcriber
         self.speaker = self._speaker() if speaker == "auto" else speaker
@@ -194,6 +203,15 @@ class Core:
                                threshold=self.settings.voice.voice_id_threshold)
         self.designer = VoiceDesigner(self.settings.voice.design_model)
         self.brain.voice_check = self.voice_check
+        self._enrolled, self._enrolled_checked = False, -1e9
+        self._cue_lock = threading.Lock()  # the listening sounds, made in the persona's voice (decision 50)
+        self._cues: list[bytes] = []
+        self._cue_generation, self._cue_making = 0, False
+        self._cue_key: tuple[Any, ...] = ()
+        self.live = LiveMode(self.home, lambda: self.settings, persona=self._live_persona, busy=self.speaking)
+        self.scheduler.keep = self._model_needed  # Glimmer stays while a project runs (decision 51)
+        self.scheduler.idle_after = self._idle_after()
+        self.scheduler.brain_doze_grace = self._idle_after()["brain"]
         self.streams = 0
         self._speaking_until = 0.0
         self._persona_name, self._listened_at = "", -1e9
@@ -223,6 +241,7 @@ class Core:
 
     def stop(self) -> None:
         self.stop_event.set()
+        self.live.stop()
         self.desktop.stop()
         self.runner.shutdown()
         self.gateway.stop()
@@ -233,11 +252,27 @@ class Core:
     def reload_settings(self) -> None:
         self.settings = settings_module.load(self.home)
         self.scheduler.budget_gb = self.settings.models.budget_gb
+        self.scheduler.idle_after = self._idle_after()
+        self.scheduler.brain_doze_grace = self._idle_after()["brain"]
+
+    # Memory: Glimmer only while there's work (decision 51) ---------------------------------------------------------
+    def _model_needed(self, role: str) -> bool:
+        """Whether a background model is still needed though idle a while: a project is running."""
+        return role in ("orchestrator", "coder") and self.runner.current is not None
+
+    def _idle_after(self) -> dict[str, float]:
+        """How long Glimmer (and a separate coder) stays loaded after its last request with no project running."""
+        seconds = float(self.settings.models.orchestrator_idle_minutes) * 60.0
+        # Found in the owner's logs (decision 62): the brain unloaded 30 s after Qwen dozed, or after 10 idle
+        # minutes, and a dozen first replies then waited 13 to 21 s for it to load again.
+        brain = float(self.settings.models.brain_idle_minutes) * 60.0
+        return {"orchestrator": seconds, "coder": seconds, "brain": brain}
 
     # The audio stream's hooks -----------------------------------------------------------------------------------
     def converse_stream(self, text: str, *, spoken: bool = True, device: str | None = None,
                         recognized_ms: float | None = None, cancel: threading.Event | None = None,
-                        audio: bytes = b"", follow_up: bool = False, continues: str = "") -> Iterator[dict[str, Any]]:
+                        audio: bytes = b"", follow_up: bool = False, continues: str = "",
+                        session: bool = False) -> Iterator[dict[str, Any]]:
         """One turn through the brain, recorded in the Chat tab as it goes. ``continues``: the turn this one goes on
         with (the stream heard more of it, decision 40), whose message it revises rather than adds to."""
         if not follow_up:  # a follow-up keeps Qwen awake only if it turns out to be for Qwen
@@ -252,7 +287,8 @@ class Core:
             mine = self.chat.add("you", text, kind)
         silent = False
         for event in self.brain.converse_stream(text, spoken=spoken, device=device, recognized_ms=recognized_ms,
-                                                cancel=cancel, audio=audio, follow_up=follow_up):
+                                                cancel=cancel, audio=audio, follow_up=follow_up,
+                                                session=session):
             silent = silent or event["type"] == "silent"
             said = event.get("text") if event["type"] == "say" else event.get("say") if event["type"] == "reply" else ""
             if said and not (cancel is not None and cancel.is_set()):
@@ -349,6 +385,10 @@ class Core:
         log.info("Taking a %g-minute break, as asked.", minutes)
         return f"Resting for {minutes:g} minutes; your name wakes me. Say a few words, at most."
 
+    def heard_only(self, cancel: threading.Event, heard: list[str], partly: str = "") -> None:
+        """The stream cut an answer off: the brain keeps only what the owner heard of it (decision 46)."""
+        self.brain.heard_only(cancel, heard, partly)
+
     def interrupted(self) -> None:
         """The owner cut Qwen off: noted for the daily review, and a cue for Grow, both toward briefer answers."""
         try:
@@ -379,6 +419,23 @@ class Core:
         """How likely Smart Turn thinks the owner has finished; the stream decides how sure is sure enough."""
         return self.smart_turn.probability(pcm16) if self.smart_turn is not None else None
 
+    def owner_enrolled(self) -> bool:
+        """Whether there's a voiceprint to tell the owner by (read at most every few seconds: the stream asks often)."""
+        now = time.monotonic()
+        if now - self._enrolled_checked > 5.0:
+            self._enrolled, self._enrolled_checked = self.voiceid.enrolled, now
+        return self._enrolled
+
+    def speaker_match(self, audio: bytes) -> str:
+        """Who said ``audio``, as far as the voiceprint can tell (decision 47): \"owner\", \"other\", or \"unknown\"
+        (no voiceprint, too short to tell, or speech-server unavailable)."""
+        if not self.owner_enrolled():
+            return "unknown"
+        score = self.voiceid.similarity(audio)
+        if score is None:
+            return "unknown"
+        return "owner" if score >= self.settings.voice.owner_voice_match else "other"
+
     def voice_check(self, audio: bytes) -> tuple[bool, str]:
         """Whether a spoken approval may count: always when voice ID isn't set up, else only in your voice."""
         if not self.voiceid.enrolled:
@@ -398,7 +455,10 @@ class Core:
         if self.speaker is None:
             return None
         try:
-            audio = self.speaker.wav(self.pronounce(sentence))  # numbers in words, names said right (decision 35)
+            words = for_speech(sentence)  # only words reach the voice (decision 57)
+            if not any(character.isalnum() for character in words):
+                return None
+            audio = self.speaker.wav(self.pronounce(words))  # numbers in words, names said right (decision 35)
         except Exception:
             log.exception("Speaking a sentence failed")
             return None
@@ -408,6 +468,55 @@ class Core:
             now = time.monotonic()
             self._speaking_until = max(self._speaking_until, now) + self.seconds_of(audio)
         return audio
+
+    # Live mode (decision 55) --------------------------------------------------------------------------------------
+    def live_active(self) -> bool:
+        """Live mode has the microphone and speakers: the app's stream steps aside."""
+        return self.live.active()
+
+    def set_live(self, on: bool) -> str:
+        """Turn Live mode on or off (the brain's live_mode tool, the API, VoiceChat's end_call)."""
+        if on:
+            return self.live.start()
+        was = self.live.stop(after=1.5)  # its goodbye is heard first
+        return "Live mode is ending." if was else "Live mode isn't on."
+
+    def live_ask(self, text: str) -> str:
+        """What VoiceChat delegated: answered by the brain as a spoken turn (so it's written to be said), and in
+        the Chat tab."""
+        return self.reply(text, spoken=True)
+
+    def _live_persona(self) -> tuple[str, str, str]:
+        try:
+            persona = self.personas.get(self.settings.persona)
+            return persona.name, self.owner(), persona.personality
+        except Exception:
+            return self.settings.name, self.owner(), ""
+
+    def cue_audio(self) -> bytes | None:
+        """A soft listening sound (\"uh-huh\") in the persona's voice, quieter than speech (decision 50); None until
+        they've been made, which the first call starts in the background, so the stream never waits on a voice."""
+        with self._cue_lock:
+            cues, generation = self._cues, self._cue_generation
+            if not cues and not self._cue_making and self.speaker is not None:
+                self._cue_making = True
+                threading.Thread(target=self._make_cues, args=(generation,), name="listening-sounds",
+                                 daemon=True).start()
+        return random.choice(cues) if cues else None
+
+    def _make_cues(self, generation: int) -> None:
+        made: list[bytes] = []
+        try:
+            for text in LISTENING_SOUNDS:
+                audio = self.speaker.wav(text) if self.speaker is not None else None
+                if audio:
+                    made.append(traits.louder(audio, self._volume * CUE_GAIN))
+        except Exception:
+            log.exception("The listening sounds couldn't be made")
+        with self._cue_lock:
+            self._cue_making = False
+            if generation == self._cue_generation:
+                self._cues = made
 
     def speaking(self) -> bool:
         """Whether Qwen's voice is (about to be) playing: the wake listener ignores the phrase meanwhile."""
@@ -436,6 +545,13 @@ class Core:
             clip = persona.clip_path(self.home)
             self.speaker.use(voice=persona.voice.builtin, recording=clip if clip and clip.exists() else None,
                              transcript=persona.voice.transcript, speed=self.speed_of(persona, values))
+        voice = (persona.voice.builtin, persona.voice.transcript, str(persona.clip_path(self.home) or ""),
+                 round(self.speed_of(persona, values), 3), round(self._volume, 3))
+        with self._cue_lock:  # listening sounds in an old voice are made again, but only when the voice changed
+            if voice != self._cue_key:
+                self._cues, self._cue_generation, self._cue_key = [], self._cue_generation + 1, voice
+        if self.settings.voice.listening_sounds:
+            self.cue_audio()  # made now, in the background, rather than in the middle of the owner's turn
         changed = bool(self._persona_name) and persona.name != self._persona_name
         self._persona_name = persona.name
         if changed:  # the last few exchanges were in the old persona's manner, and the brain would carry it on
@@ -636,8 +752,8 @@ class Core:
         listed.append({"name": "Smart Turn", "enabled": self.smart_turn_ready, "problem": "",
                        "detail": "decides when you've finished speaking"})
         listed.append({"name": "Voice ID", "enabled": self.voiceid.enrolled, "problem": "",
-                       "detail": "spoken approvals only in your voice" if self.voiceid.enrolled else
-                       "not set up (Devices tab)"})
+                       "detail": "spoken approvals only in your voice; your voice keeps conversations open"
+                       if self.voiceid.enrolled else "not set up (Devices tab)"})
         listed.append({"name": "Workbench (NOCA)", "enabled": bool(self.settings.noca.workbench_vm), "problem": "",
                        "detail": "isolated VM where projects are built"})
         listed.append({"name": "Web search (SearXNG)", "enabled": True, "problem": "",

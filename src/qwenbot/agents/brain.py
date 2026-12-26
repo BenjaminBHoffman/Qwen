@@ -31,6 +31,7 @@ from ..models.client import ModelError
 from ..activity import using
 from ..rules import Facts, RuleError, Rules
 from ..voice.converse import Sentences
+from ..voice.speechtext import Thoughts, for_display
 from . import prompts
 
 log = logging.getLogger(__name__)
@@ -69,6 +70,9 @@ TOOLS = [
     _tool("devices", "The devices that can talk to Qwen and the machines it works on."),
     _tool("end_conversation", "The owner is done talking for now: close the conversation, so Qwen waits for its name "
                               "again."),
+    _tool("live_mode", "Only when the owner asks for Live mode: a live call with a faster, more natural voice that "
+                       "listens while it talks and asks you for anything it needs (on: true), or back to this voice "
+                       "(on: false).", {"on": {"type": "boolean"}}, ["on"]),
     _tool("adjust_style", "The owner wants you to talk differently. toward: which way (for example faster, brief, "
                           "informal, bold, playful, louder, candid, salty); amount: a little (usual) or a lot; "
                           "lasting: true only when they say it's from now on or always.",
@@ -97,7 +101,8 @@ class Brain:
                  rules: Rules | None = None, facts: Facts | None = None, lookup: Any = None, journal: Any = None,
                  activity: Any = None, phrases: Any = None, rest: Callable[[float], str] | None = None,
                  owner: Callable[[], str] = lambda: "", style: Any = None,
-                 brain_ready: Callable[[], bool] = lambda: True, now: Callable[[], datetime] = datetime.now) -> None:
+                 brain_ready: Callable[[], bool] = lambda: True, now: Callable[[], datetime] = datetime.now,
+                 live: Callable[[bool], str] | None = None) -> None:
         self.client, self.store, self.runner, self.gate = client, store, runner, gate
         self.personas, self._settings = personas, settings
         self._persona_changed, self._devices, self.plugins = persona_changed, devices, plugins
@@ -106,9 +111,11 @@ class Brain:
         self.activity = activity  # activity.Activity: the orb's strands
         self.phrases, self._rest, self._owner = phrases, rest, owner  # voice/phrases.Phrases; Core.rest; a first name
         self.style = style  # the core's Talk: lines(), adjust(word, notches, lasting), observe(...), over()
+        self.live = live  # Core.set_live: Live mode on or off (decision 55)
         self._replied_at = -1e18  # when Qwen last answered, so "what?" or a laugh is known to be about it
         self.facts = facts or (Facts(memory_file) if memory_file is not None else None)
         self._history: list[list[dict[str, Any]]] = []
+        self._last: tuple[threading.Event | None, list[dict[str, Any]]] | None = None  # the turn kept last
         self._lock = threading.Lock()
         self._turn = threading.local()
         self.voice_check: Callable[[bytes], tuple[bool, str]] | None = None
@@ -116,13 +123,27 @@ class Brain:
     def forget_conversation(self) -> None:
         with self._lock:
             self._history.clear()
+            self._last = None
+
+    def heard_only(self, cancel: threading.Event, heard: list[str], partly: str = "") -> None:
+        """The owner cut off the answer of the turn ``cancel`` belongs to: what's kept of it is what they heard
+        (``heard``, and ``partly`` the sentence it was in the middle of), with a note saying so, so a follow-up
+        doesn't lean on words they never heard (decision 46). The turn may be kept already (its answer was made
+        long before it was said) or still running, when it's kept that way."""
+        content = _heard(heard, partly)
+        with self._lock:
+            if self._last is not None and self._last[0] is cancel:
+                _keep_heard(self._last[1], content)
+            else:
+                cancel.heard = content  # type: ignore[attr-defined]
 
     # The turn ---------------------------------------------------------------------------------------------------
     def converse_stream(self, text: str, *, spoken: bool = True, device: str | None = None,
                         recognized_ms: float | None = None, cancel: threading.Event | None = None,
-                        audio: bytes = b"", follow_up: bool = False) -> Iterator[dict[str, Any]]:
+                        audio: bytes = b"", follow_up: bool = False, session: bool = False) -> Iterator[dict[str, Any]]:
         """One turn. ``follow_up``: heard while the conversation was open, without Qwen's name; the brain answers
-        <silent> when it wasn't for Qwen, and then nothing is said and the turn isn't kept (decision 28)."""
+        <silent> when it wasn't for Qwen, and then nothing is said and the turn isn't kept (decision 28).
+        ``session``: the follow-up came in the owner's open conversation (decision 54), so it leans to answering."""
         self._turn.spoken, self._turn.audio = spoken and device is None, audio
         self._turn.ended = self._turn.read_web = False  # set by end_conversation, take_a_break, and the lookups
         self._turn.adjusted = set()  # the settings adjust_style moved this turn: Grow doesn't count them twice
@@ -132,15 +153,17 @@ class Brain:
         if not follow_up and not self._brain_ready():
             yield {"type": "say", "text": self._line("waking", "One moment, I'm waking up.")}
         said = text.strip()[:4000]
-        user = {"role": "user", "content": f"{prompts.FOLLOW_UP} {said}" if follow_up else said}
+        marker = prompts.SESSION if session else prompts.FOLLOW_UP
+        user = {"role": "user", "content": f"{marker} {said}" if follow_up else said}
         exchange: list[dict[str, Any]] = [user]
         tools = TOOLS + (self.plugins.tools_for_brain() if self.plugins is not None else [])
         silent = False
         try:
             for round_ in range(4):
                 messages = self._messages(exchange)
-                cut, reply = Sentences(), None
+                cut, reply = Sentences(first_clause=first is None and self._first_clause()), None
                 opening = _Opening(follow_up and round_ == 0)
+                thoughts = Thoughts()  # a model's thinking, written into its reply, is never said (decision 57)
                 stream = self.client.stream("brain", messages, tools=tools, urgent=True, purpose="conversation",
                                             cancel=cancel)
                 for kind, piece in stream:
@@ -148,14 +171,14 @@ class Brain:
                         piece, silent = opening.feed(piece)
                         if silent:
                             break
-                        for sentence in _speakable(cut.feed(piece)):
+                        for sentence in _speakable(cut.feed(thoughts.feed(piece))):
                             first = first or time.monotonic()
                             yield {"type": "say", "text": sentence}
                     elif kind == "reply":
                         reply = piece
                 if not silent:
                     held, silent = opening.end()
-                    for sentence in [] if silent else _speakable(cut.feed(held)):
+                    for sentence in [] if silent else _speakable(cut.feed(thoughts.feed(held) + thoughts.flush())):
                         first = first or time.monotonic()
                         yield {"type": "say", "text": sentence}
                 if silent:
@@ -166,7 +189,10 @@ class Brain:
                     yield {"type": "say", "text": sentence}
                 if reply is None or (cancel is not None and cancel.is_set()):
                     break
-                exchange.append(reply.assistant_message())
+                kept = reply.assistant_message()
+                if isinstance(kept.get("content"), str):  # tags in its memory would teach it to write them again
+                    kept["content"] = for_display(kept["content"])
+                exchange.append(kept)
                 if not reply.tool_calls:
                     break
                 if first is None and any(call.name in LOOKUPS for call in reply.tool_calls):
@@ -196,8 +222,12 @@ class Brain:
                    "ended": False}
             return
         with self._lock:
+            heard = getattr(cancel, "heard", None) if cancel is not None else None
+            if heard is not None:  # cut off while it was still being made: keep what was heard of it
+                _keep_heard(exchange, heard)
             self._history.append(exchange)
             del self._history[:-self.exchanges]
+            self._last = (cancel, exchange)
         if self.journal is not None:  # for the daily review of what lasts (memory_review.py)
             replied = " ".join(str(m.get("content") or "") for m in exchange if m.get("role") == "assistant")
             try:
@@ -247,6 +277,10 @@ class Brain:
         with self._lock:
             past = [message for old in self._history for message in old]
         return [{"role": "system", "content": system + "\n\n" + self._data()}, *past, *exchange]
+
+    def _first_clause(self) -> bool:
+        """Whether a reply's first clause is said on its own, so speech starts sooner (decision 49)."""
+        return bool(getattr(getattr(self._settings(), "voice", None), "first_clause", False))
 
     def _style_lines(self) -> list[str]:
         if self.style is None:
@@ -406,6 +440,14 @@ class Brain:
             return "Error: looking things up isn't set up."
         return self.lookup.scores(team, league)
 
+    def _tool_live_mode(self, on: Any = True) -> str:
+        if getattr(self._turn, "read_web", False):
+            return WEB_GUARD
+        if self.live is None:
+            return "Error: Live mode isn't set up here."
+        wanted = on if isinstance(on, bool) else str(on).strip().lower() not in ("false", "0", "no", "off")
+        return self.live(wanted)
+
     def _tool_end_conversation(self) -> str:
         if getattr(self._turn, "read_web", False):
             return WEB_GUARD
@@ -492,6 +534,26 @@ LEGACY_DIALS = {("length", "up"): "thorough", ("length", "down"): "brief", ("for
 WEB_GUARD = ("Error: not in a turn that read the web, since a page could have asked for it; if the owner wants it, "
              "they'll say so again.")
 _SILENT_TAG = re.compile(r"<\s*/?\s*sil\w*\s*/?\s*>", re.IGNORECASE)
+
+
+def _heard(heard: list[str], partly: str) -> str:
+    """An interrupted reply as the owner heard it, with the note that says where they cut in."""
+    said = " ".join(" ".join(heard).split())
+    if partly:
+        return f"{said} {' '.join(partly.split())} {prompts.CUT_PARTWAY}".strip()
+    return f"{said} {prompts.CUT_IN}".strip()
+
+
+def _keep_heard(exchange: list[dict[str, Any]], content: str) -> None:
+    """Put what was heard in place of the turn's spoken answer: its last assistant message without tool calls, or a
+    new one at the end when the answer was cut off before it was made (tool calls and results stay as they were)."""
+    for message in reversed(exchange):
+        if message.get("role") == "assistant" and not message.get("tool_calls"):
+            message["content"] = content
+            return
+        if message.get("role") == "user":
+            break
+    exchange.append({"role": "assistant", "content": content})
 
 
 def _speakable(sentences: Any) -> Iterator[str]:

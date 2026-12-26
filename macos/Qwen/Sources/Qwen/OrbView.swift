@@ -22,12 +22,14 @@ struct OrbView: View {
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: false)) { context in
             let time = context.date.timeIntervalSinceReferenceDate
+            let look = model.orbLook  // the active persona's (decision 59)
+            let turning = time * look.spin
             Canvas { canvas, size in
                 let abilities = model.summary?.capabilities ?? []
                 motion.advance(to: time, level: model.level, abilities: abilities, size: size)
-                let frame = motion.dynamics.frame(mode: model.orbMode, time: time, reduceMotion: reduceMotion)
-                let painter = OrbPainter(frame: frame, time: time, still: reduceMotion, abilities: abilities,
-                                         motion: motion)
+                let frame = motion.dynamics.frame(mode: model.orbMode, time: turning, reduceMotion: reduceMotion)
+                let painter = OrbPainter(frame: frame, time: turning, still: reduceMotion, abilities: abilities,
+                                         motion: motion, labels: look.labels, look: look, mode: model.orbMode)
                 painter.paint(&canvas, size: size)
             }
         }
@@ -196,6 +198,8 @@ struct OrbPainter {
     let abilities: [CapabilityInfo]
     let motion: OrbMotion
     var labels: Bool = true  // the names by the structures in use or under the pointer; not on the icon
+    var look = OrbLook()  // the persona's colors, surge, halo, and details (decision 59); Qwen's own by default
+    var mode: OrbMode = .idle  // for the attention color
 
     private struct Layer {
         var soft = Path()
@@ -214,15 +218,30 @@ struct OrbPainter {
         let hovered: Bool
     }
 
+    /// How lit the frame is, with the look's surge: what's above idle is scaled, so 0 stays calm and 2 is vivid.
+    private var glowLevel: Double {
+        let idle = 0.48
+        return frame.glow <= idle ? frame.glow : idle + (frame.glow - idle) * look.surgeStrength
+    }
+
     private var energy: Double {
-        min(1.3, frame.glow)
+        min(1.3 + 0.3 * max(0.0, look.surgeStrength - 1.0), glowLevel)
     }
 
     func paint(_ canvas: inout GraphicsContext, size: CGSize) {
         let center = CGPoint(x: size.width / 2, y: size.height / 2)
         let reach = Double(min(size.width, size.height)) / 2 * 0.9
-        let color = Color(hue: frame.hue, saturation: frame.saturation, brightness: frame.brightness)
-        let hot = Color(hue: min(1.0, frame.hue + 0.035), saturation: frame.saturation * 0.4, brightness: 1.0)
+        let palette = OrbPalette(look: look, frame: frame, mode: mode)
+        let color = Color(palette.core)
+        let hot = Color(palette.center)
+        let shellColor = Color(palette.shell)
+        let ringColor = Color(palette.rings)
+        let nodeColor = Color(palette.nodes)
+        let nodeHot = look.nodes.isEmpty ? hot : Color(HSB(hue: palette.nodes.hue,
+                                                            saturation: palette.nodes.saturation * 0.45,
+                                                            brightness: 1.0))
+        let strandColor = Color(palette.strands)
+        let surgeColor = Color(palette.surge)
         let leanX = still ? 0.0 : Double(motion.lean.x)
         let leanY = still ? 0.0 : Double(motion.lean.y)
         let view = Turn(yaw: leanX * 0.35, pitch: 0.28 + leanY * 0.25)
@@ -230,26 +249,27 @@ struct OrbPainter {
         halo(&canvas, center: center, radius: reach * 0.6, color: color)
         canvas.blendMode = .plusLighter
         for item in placed where item.node.z < 0 {
-            structure(&canvas, item, center: center, reach: reach, view: view, color: color, hot: hot)
+            structure(&canvas, item, center: center, reach: reach, view: view, color: nodeColor, hot: nodeHot)
         }
-        ring(&canvas, center: center, reach: reach, view: view, color: color, front: false)
+        ring(&canvas, center: center, reach: reach, view: view, color: ringColor, front: false)
         let mantleTurn = Turn(yaw: -frame.turn * 0.6 + leanX * 0.35, pitch: 0.42 + leanY * 0.25)
         let mantle = shell(OrbScene.mantle, center: center, radius: reach * 0.64, turn: mantleTurn)
-        light(&canvas, mantle.back, color: color, strength: 0.22)
+        light(&canvas, mantle.back, color: shellColor, strength: 0.22)
         for item in placed where item.level > 0.02 {
-            strands(&canvas, item, center: center, color: color, hot: hot)
+            strands(&canvas, item, center: center, color: strandColor, hot: surgeColor)
         }
-        core(&canvas, center: center, reach: reach, color: color, hot: hot, leanX: leanX, leanY: leanY)
-        light(&canvas, mantle.front, color: color, strength: 0.5)
-        ring(&canvas, center: center, reach: reach, view: view, color: color, front: true)
+        core(&canvas, center: center, reach: reach, color: color, hot: hot, surge: surgeColor, leanX: leanX,
+             leanY: leanY)
+        light(&canvas, mantle.front, color: shellColor, strength: 0.5)
+        ring(&canvas, center: center, reach: reach, view: view, color: ringColor, front: true)
         for item in placed where item.node.z >= 0 {
-            structure(&canvas, item, center: center, reach: reach, view: view, color: color, hot: hot)
+            structure(&canvas, item, center: center, reach: reach, view: view, color: nodeColor, hot: nodeHot)
         }
         for item in placed where labels && (item.hovered || item.level > 0.5) {
             label(&canvas, item, center: center, reach: reach)
         }
-        if frame.ripple > 0 {
-            ripples(&canvas, center: center, radius: reach * 0.45, color: color)
+        if frame.ripple > 0 && look.ripples {
+            ripples(&canvas, center: center, radius: reach * 0.45, color: ringColor)
         }
     }
 
@@ -362,7 +382,9 @@ struct OrbPainter {
             glow.stroke(lines, with: .color(color.opacity(0.45 * level)), lineWidth: 2.2)
         }
         canvas.stroke(lines, with: .color(color.opacity(0.75 * level)), lineWidth: 0.8)
-        canvas.fill(sparks, with: .color(hot.opacity(0.95 * level)))
+        if look.sparks {
+            canvas.fill(sparks, with: .color(hot.opacity(0.95 * level)))
+        }
     }
 
     private func label(_ canvas: inout GraphicsContext, _ item: Placed, center: CGPoint, reach: Double) {
@@ -377,17 +399,17 @@ struct OrbPainter {
 
     // The core and its mantle -----------------------------------------------------------------------------------
     private func core(_ canvas: inout GraphicsContext, center: CGPoint, reach: Double, color: Color, hot: Color,
-                      leanX: Double, leanY: Double) {
+                      surge: Color, leanX: Double, leanY: Double) {
         let radius = reach * 0.42 * frame.radius / 0.74
         let turn = Turn(yaw: frame.turn + leanX * 0.35, pitch: 0.42 + leanY * 0.25)
         let skin = shell(OrbScene.core, center: center, radius: radius, turn: turn)
         light(&canvas, skin.back, color: color, strength: 0.35)
         nucleus(&canvas, center: center, radius: radius, color: color, hot: hot)
         light(&canvas, skin.front, color: color, strength: 1.0)
-        sparks(&canvas, center: center, radius: radius, turn: turn, hot: hot)
+        sparks(&canvas, center: center, radius: radius, turn: turn, hot: surge)
         glow(&canvas, center: center, radius: radius, color: color, hot: hot)
-        if frame.glow > 0.85 && !still {
-            beam(&canvas, center: center, radius: radius, hot: hot)
+        if glowLevel > 0.85 && !still {
+            beam(&canvas, center: center, radius: radius, hot: surge)
         }
     }
 
@@ -463,7 +485,7 @@ struct OrbPainter {
 
     /// Sparks running along some of the core's traces, on its near side.
     private func sparks(_ canvas: inout GraphicsContext, center: CGPoint, radius: Double, turn: Turn, hot: Color) {
-        guard !still else { return }
+        guard !still, look.sparks else { return }
         var dots = Path()
         for index in stride(from: 0, to: OrbScene.core.count, by: 7) {
             let trace = OrbScene.core[index]
@@ -497,7 +519,7 @@ struct OrbPainter {
     /// While Qwen thinks hard (or speaks loudly), a flickering beam crosses the core.
     private func beam(_ canvas: inout GraphicsContext, center: CGPoint, radius: Double, hot: Color) {
         let flicker = 0.55 + 0.45 * sin(time * 9.0) * sin(time * 3.7)
-        let strength = max(0.0, min(1.0, (frame.glow - 0.85) * 4.0)) * flicker
+        let strength = max(0.0, min(1.0, (glowLevel - 0.85) * 4.0)) * flicker
         let dx = cos(-1.05) * radius * 1.55
         let dy = sin(1.05) * radius * 1.55
         var line = Path()
@@ -530,7 +552,7 @@ struct OrbPainter {
     }
 
     private func halo(_ canvas: inout GraphicsContext, center: CGPoint, radius: Double, color: Color) {
-        let lit = min(1.0, energy)
+        let lit = min(1.0, energy) * look.halo
         let gradient = Gradient(colors: [color.opacity(0.3 * lit), color.opacity(0.07 * lit), Color.clear])
         let shading = GraphicsContext.Shading.radialGradient(gradient, center: center,
                                                              startRadius: CGFloat(radius * 0.2),

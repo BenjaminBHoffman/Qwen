@@ -13,6 +13,7 @@ struct PersonasView: View {
     @StateObject private var form = PersonaForm()  // not @State: see PersonaForm
     @StateObject private var recorder = ClipRecorder()
     @StateObject private var tune = TuneForm()
+    @StateObject private var orbForm = OrbForm()  // the editor's Orb section (decision 59)
 
     static let passage = "The morning light settled over the quiet harbor, and one by one the little boats began to "
         + "stir as the town woke up around them."
@@ -125,6 +126,11 @@ struct PersonasView: View {
                 if !recorder.problem.isEmpty {
                     Text(recorder.problem).font(.caption2).foregroundStyle(Theme.ember)
                 }
+                Divider()
+                OrbEditor(form: orbForm) {
+                    model.savePersona(["slug": form.selected, "name": form.name, "orb": orbForm.look.payload],
+                                      new: false)
+                }
             }
         }
     }
@@ -139,6 +145,7 @@ struct PersonasView: View {
         form.builtin = persona.voice.builtin
         form.transcript = persona.voice.transcript
         form.rights = persona.voice.rights
+        orbForm.look = persona.orb ?? OrbLook()
     }
 
     private func startNew() {

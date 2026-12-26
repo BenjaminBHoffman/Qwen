@@ -5,8 +5,10 @@ Guarantees:
 - Projects run in priority, then arrival, order; a paused or waiting project is skipped until resumed or answered.
 - Pausing or cancelling sets the running project's stop flag; every model call, tool, and approval wait checks it.
 - A crash or restart loses nothing: the next start resumes the project at its last checkpoint (store.py).
-- Heavy work waits for wall power unless ``lifecycle.work_on_battery`` is on, and holds a power assertion so the Mac
-  doesn't idle-sleep mid-project.
+- Project work rests only when the battery runs low (decision 63): on battery below
+  ``lifecycle.battery_floor_percent`` (20), no project starts, and a running one is paused at its next step (checked
+  every minute); it picks up where it was once the Mac is charging or back above the floor. Work holds a power
+  assertion so the Mac doesn't idle-sleep mid-project.
 - An unexpected failure doesn't end the project: it waits, with the problem as its question, so the owner can say
   "try again" once it's fixed.
 """
@@ -33,12 +35,14 @@ STOP_WORDS = ("stop the project", "cancel", "give up", "stop it", "abandon")
 
 class Runner:
     def __init__(self, store: Store, events: EventFeed, orchestrator: Any,
-                 workspace_for: Callable[[Project], Any], *, on_battery: Callable[[], bool | None] = lambda: False,
-                 work_on_battery: Callable[[], bool] = lambda: False, power: Any = None, gate: Any = None,
-                 mac_workspace_for: Callable[[Project], Any] | None = None) -> None:
+                 workspace_for: Callable[[Project], Any], *,
+                 low_battery: Callable[[], tuple[bool, int | None]] = lambda: (False, None),
+                 floor: Callable[[], int] = lambda: 20, power: Any = None, gate: Any = None,
+                 mac_workspace_for: Callable[[Project], Any] | None = None, power_check: float = 60.0) -> None:
         self.store, self.events, self.orchestrator = store, events, orchestrator
         self.workspace_for, self.gate, self.mac_workspace_for = workspace_for, gate, mac_workspace_for
-        self._on_battery, self._work_on_battery, self._power = on_battery, work_on_battery, power
+        self._low_battery, self._floor, self._power = low_battery, floor, power
+        self._power_check = power_check  # seconds between battery checks while a project runs
         self._wake = threading.Event()
         self._quit = threading.Event()
         self._lock = threading.Lock()
@@ -137,20 +141,50 @@ class Runner:
             project = self.store.next_runnable()
             if project is None:
                 continue
-            if self._on_battery() and not self._work_on_battery():
+            low, charge = self._battery()
+            if low:
                 if not self._battery_told:
-                    self.events.add("progress", "I'll keep working once the Mac is plugged in.", speak=False)
+                    self.events.add("progress", f"Project work is resting: the battery is at {_charge(charge)}. I'll "
+                                                f"carry on once the Mac is charging or above {self._floor()}%.",
+                                    target=project.id, speak=False)
                     self._battery_told = True
+                if project.status == "queued":
+                    self.store.update(project.id, phase=f"Waiting: battery below {self._floor()}%")
                 continue
+            if self._battery_told:
+                self.events.add("progress", f"Back to {project.title}: the battery's fine again.",
+                                target=project.id, speak=False)
             self._battery_told = False
             self._run(project)
 
+    def _battery(self) -> tuple[bool, int | None]:
+        try:
+            return self._low_battery()
+        except Exception:
+            log.exception("The battery couldn't be read; project work goes on")
+            return False, None
+
+    def _watch_battery(self, project: Project, stop: threading.Event, ended: threading.Event) -> None:
+        """While ``project`` runs: once the battery is low, it's paused at its next step, to carry on later."""
+        while not ended.wait(self._power_check):
+            low, charge = self._battery()
+            if low and not stop.is_set():
+                self._battery_told = True
+                self.events.add("progress", f"The battery is at {_charge(charge)}, so I've paused {project.title}; "
+                                            "I'll pick it up where it was once the Mac is charging.",
+                                target=project.id)
+                log.info("Project %s rests: the battery is at %s.", project.slug, _charge(charge))
+                stop.set()
+                return
+
     def _run(self, project: Project) -> None:
-        stop = threading.Event()
+        stop, ended = threading.Event(), threading.Event()
         with self._lock:
             self._current = (project.id, stop)
         if self._power is not None:
             self._power.start()
+        threading.Thread(target=self._watch_battery, args=(project, stop, ended), name="project-battery",
+                         daemon=True).start()
         try:
             workspace = self.workspace_for(project)
             outcome = self.orchestrator.run(project.id, workspace, stop=stop)
@@ -161,6 +195,7 @@ class Runner:
             if not stop.is_set():
                 self._problem(project, exc)
         finally:
+            ended.set()
             if self._power is not None:
                 self._power.stop()
             with self._lock:
@@ -181,3 +216,7 @@ class Runner:
         with self._lock:
             if self._current is not None and (project_id is None or self._current[0] == project_id):
                 self._current[1].set()
+
+
+def _charge(charge: int | None) -> str:
+    return f"{charge}%" if charge is not None else "low"

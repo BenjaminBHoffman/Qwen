@@ -101,6 +101,16 @@ class VoiceID:
             return True, score, "It sounds like you."
         return False, score, "That didn't sound like your enrolled voice."
 
+    def similarity(self, pcm16: bytes) -> float | None:
+        """How alike ``pcm16`` and the enrolled voice sound (cosine), or ``None`` when that can't be said: no
+        voiceprint, too short a clip, or no voiceprint made for it. Used to tell the owner from the TV and other
+        people in a conversation (decision 47), where a wrong guess costs a reply, not an approval."""
+        stored = self._stored().get("embedding")
+        if not stored or len(pcm16) < int(MIN_CHECK_SECONDS * RATE) * 2:
+            return None
+        vector = self.embedder.embed(pcm16)
+        return cosine(vector, stored) if vector else None
+
     def delete(self) -> None:
         self.path.unlink(missing_ok=True)
 

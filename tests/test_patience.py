@@ -157,6 +157,7 @@ class ContinuingTests(unittest.TestCase):
         session = self.session
         session._hearing, session._barge, session._heard_ms = Hearing(text), False, 2000
         session._conversation, session._continuing = session._in_conversation(), None
+        session._short, session._sessioned = session._in_short_window(), session._session_open()
         session._end_hearing()
 
     def speak_again(self, text: str) -> None:
@@ -234,9 +235,15 @@ class ContinuingTests(unittest.TestCase):
         self.assertTrue(self.sent("stop"))  # Qwen stopped to take in the rest
         self.now[0] += 5  # still saying its new answer, but well after that turn ended
         self.assertTrue(self.session._busy_speaking())
-        self.speak_again("and the tables green")  # talking over it, without the name, is nothing
+        self.server.settings.voice.barge_in = "words"  # as before decision 45: talking over it, without the
+        self.speak_again("and the tables green")      # name, is nothing
         self.settle()
         self.assertEqual(len(self.server.turns), 2)
+        self.server.settings.voice.barge_in = "pause"  # now: in the conversation, it yields to the owner
+        self.speak_again("and the tables green")
+        self.settle()
+        self.assertEqual(self.server.turns[-1][0], "and the tables green")
+        self.assertTrue(self.server.turns[-1][1]["follow_up"])  # the brain may still find it wasn't for it
 
     def test_while_qwen_thinks_the_usual_bar_hears_the_owner(self):
         self.server.transcriber = SimpleNamespace(listen=lambda: Hearing(""))
@@ -259,6 +266,7 @@ class ConversationTests(unittest.TestCase):
         session = self.session
         session._hearing, session._barge, session._heard_ms = Hearing(text), False, 1500
         session._conversation, session._continuing = session._in_conversation(), None
+        session._short, session._sessioned = session._in_short_window(), session._session_open()
         session._end_hearing()
         if session._turn is not None:
             session._turn[0].join(5)

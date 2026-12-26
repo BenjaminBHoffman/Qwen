@@ -1,7 +1,7 @@
 """Power on the Mac: whether it runs on battery, and an assertion that keeps it awake while work runs.
 
-Why: background work (a job run, a report) shouldn't be cut short by the Mac idle-sleeping, and heavy work shouldn't
-drain the battery unless the owner allows it (``lifecycle.on_battery``).
+Why: background work (a job run, a report) shouldn't be cut short by the Mac idle-sleeping, and project work rests
+only when the battery runs low: on battery below ``lifecycle.battery_floor_percent`` (20), decision 63.
 
 Interfaces (from the macOS manual pages, and a live check in docs/HANDOFF.md): ``pmset -g batt`` starts with "Now
 drawing from 'AC Power'" (or 'Battery Power', or 'UPS Power'); ``caffeinate -i -w PID`` holds an assertion against idle
@@ -28,6 +28,35 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 _SOURCE = re.compile(r"Now drawing from '([^']+)'")
+
+
+_PERCENT = re.compile(r"(\d{1,3})%")
+
+
+def battery(run: Callable[..., Any] = subprocess.run) -> tuple[bool | None, int | None]:
+    """Whether the Mac runs on battery (None when it can't tell), and its charge in percent (None when pmset gives
+    none, as on a Mac without a battery). From the line under "Now drawing from", like
+    " -InternalBattery-0 (id=...)\t85%; discharging; 4:12 remaining present: true"."""
+    try:
+        done = run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    text = str(done.stdout or "")
+    source, charge = _SOURCE.search(text), _PERCENT.search(text)
+    return (None if source is None else source.group(1) == "Battery Power",
+            None if charge is None else max(0, min(100, int(charge.group(1)))))
+
+
+def low_battery(floor: int, run: Callable[..., Any] = subprocess.run) -> tuple[bool, int | None]:
+    """Whether project work should rest now: on battery, with the charge below ``floor`` percent (0 never rests,
+    100 rests whenever on battery); and the charge. Charging, a desktop, or a charge pmset doesn't give never
+    rests (bar 100), so a reading that fails doesn't stop the work."""
+    draining, charge = battery(run)
+    if not draining or floor <= 0:
+        return False, charge
+    if floor >= 100:
+        return True, charge
+    return (charge is not None and charge < floor), charge
 
 
 def on_battery(run: Callable[..., Any] = subprocess.run) -> bool | None:

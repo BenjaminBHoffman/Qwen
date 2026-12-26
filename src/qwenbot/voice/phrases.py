@@ -16,9 +16,10 @@ GREETINGS = ("Hey{n}! What do you need?", "Hi{n}! Right here.", "Yes{c}?", "Righ
              "What can I do for you{c}?", "Hey! Go ahead.", "All ears{c}.", "Here{c}. What do you need?")
 MORNING = ("Morning{n}! What do you need?", "Good morning{c}. What can I do?")
 EVENING = ("Evening{n}! What can I do?", "Hey{n}, burning the midnight oil?")
-WAKING = ("One sec{c}, just waking up.", "Give me a moment, I was dozing.", "Coming{c}, one second.",
+# Never a stop phrase in Qwen's own lines (decision 53): heard back through the speakers, "one sec" stopped it.
+WAKING = ("Just a moment{c}, waking up.", "Give me a moment, I was dozing.", "Coming{c}, just a moment.",
           "Hang on, warming up.")
-LOOKING = ("Let me check.", "One sec, looking it up.", "Let me see.", "Checking now.", "Let me find out.",
+LOOKING = ("Let me check.", "Just a moment, looking it up.", "Let me see.", "Checking now.", "Let me find out.",
            "Give me a second to look.")
 
 

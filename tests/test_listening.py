@@ -121,6 +121,7 @@ class StreamTests(unittest.TestCase):
         session = self.session
         session._hearing, session._barge, session._heard_ms = hearing, barge, ms
         session._conversation = session._in_conversation()
+        session._short, session._sessioned = session._in_short_window(), session._session_open()
         session._end_hearing()
         if session._turn is not None:
             session._turn[0].join(5)

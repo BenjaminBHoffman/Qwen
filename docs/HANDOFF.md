@@ -171,3 +171,84 @@ fails, paste its output (and `qwenbot doctor`'s) into the chat.
 - [ ] Devices tab, remote access on: `tailscale serve --bg <port>` starts (the exact syntax is a live check; the
       tab shows Tailscale's error if not). On the phone, `https://<mac>.<tailnet>.ts.net/remote`, pair with the
       code, hold to talk, approve something.
+
+## 8. The conversation (decisions 45 to 52)
+
+First, with the defaults (decision 52 put the trials behind switches):
+
+- [ ] `qwenbot settings sync` says `voice.barge_in` and `voice.listening_sounds` went back to their safer defaults
+      (only if qwen.yaml still had pause and true).
+- [ ] "Hey Qwen" is greeted once; "what's the weather?" is answered whole, once.
+- [ ] Short answers start about as soon as before the update (the core's log: "first words after N ms"). If they're
+      still slow, paste the lines around a slow turn from `~/qwen-home/data/logs/core.log`.
+- [ ] After cutting it off with "stop", "what were you saying?" gets a recap of only what you heard.
+- [ ] With voice ID recorded (Devices tab), half a minute after an answer, a question without the name is answered;
+      someone else, or the TV, isn't. If your own voice is missed, lower `voice.owner_voice_match` (0.4) a little; if
+      others get in, raise it.
+- [ ] Memory: three minutes after a project finishes, Activity Monitor shows about 21 GB freed (`qwenbot models
+      status`: the orchestrator unloaded); during a project's long test command it stays loaded.
+
+Then the trials, one at a time, quitting and reopening Qwen after each change to qwen.yaml:
+
+- [ ] `voice.barge_in: listen`: talking over an answer ("actually, make it shorter") stops it once you finish, and is
+      answered; "mm-hm" doesn't. The core's log says what each talk-over came to ("Talk-over while Qwen spoke: ...").
+      If any says follow_up while you said nothing, its own voice got through: go back to words and tell me.
+- [ ] `voice.barge_in: pause`, with headphones: it holds within about a fifth of a second (app.log: "audio: held") and
+      goes on from where it stopped for "mm-hm" ("audio: going on"). Through the speakers, only if listen was clean.
+- [ ] `voice.eager_recognition: true`: short answers start sooner, never later; a long command with pauses is still
+      heard to the end.
+- [ ] `voice.listening_sounds: true`: in a long, thinking-aloud request, an occasional soft "uh-huh" that sounds like
+      the persona and doesn't cut you off.
+- [ ] The first clause said on its own (on by default) doesn't sound chopped; if it does, `voice.first_clause: false`.
+
+## 9. Talking to Qwen (decisions 53 to 56)
+
+- [ ] `macos/Qwen/build.sh --install` compiles (new: QwenKit/PlaybackQueue.swift, the source node in Audio.swift),
+      and `build.sh --test` passes PlaybackQueueTests. If the app plays nothing, `defaults write local.qwen.agent
+      continuousPlayback -bool NO` and reopen Qwen goes back to a clip per sentence; tell me what app.log says.
+- [ ] Ask something that needs a lookup through the speakers: Qwen says "Just a moment, looking it up." and doesn't
+      stop itself. The core's log has no "Talk-over while Qwen spoke: stop." you didn't say.
+- [ ] Conversation mode: "Qwen, what's the weather?", then a minute later "and tomorrow?" without the name is
+      answered; a tap on the orb (or "that's all") ends it, and after a minute and a half of saying nothing it ends
+      by itself (the orb stops showing listening).
+- [ ] Unplug or switch the speakers mid-sentence: app.log says "the devices changed" and "Qwen's voice goes on where
+      it was", and you hear the rest of the sentence. Holding and stopping no longer click.
+- [ ] `qwenbot doctor` shows Live mode ready (if not: `brew upgrade speech`). Then "Qwen, go live": once it has said
+      so, VoiceChat answers in its own voice (the first time, it downloads about 9 GB). Ask it something current
+      ("what's the weather?"): it should say it's checking, then answer from Qwen. "Goodbye" or a tap on the orb
+      brings Qwen back. `~/qwen-home/data/logs/live.log` has VoiceChat's own output; if it never asks Qwen, compare
+      `~/qwen-home/config/live-mcp.json` with speech-swift's `Examples/VoiceChatMCP/apple-reminders.json` and tell me
+      how its top level differs.
+
+## 10. Pace, clean speech, and the orb (decisions 57 to 59)
+
+- [ ] `build.sh --install` compiles (new: QwenKit/OrbLook.swift, Qwen/OrbLookViews.swift) and `build.sh --test`
+      passes OrbLookTests.
+- [ ] Ask for something with a few sentences ("tell me about tomorrow's weather and what to wear"): an even pace, no
+      long gaps between or inside sentences. If one still drags, the core's log has "Qwen's voice paused N ms"
+      with how fast the voice is; send me those lines. `voice.steady_pace: false` goes back to one sentence at a
+      time.
+- [ ] Ask it to "take five": it says its words, never a tag. Nothing it says reads out markup, links, or symbols.
+- [ ] Personas > Edit > Orb: each color, slider, and switch changes the preview at once; Save orb changes the orb in
+      the corner (Size changes the closed orb's size); another persona keeps its own look; "Qwen's own look" resets
+      it. If the system color picker opens behind the panel, the swatches and Own still work.
+
+## 11. The end-to-end orchestration test (decision 60)
+
+- [ ] With the Qwen app open and nothing else being built: `qwenbot e2e`. It gives Qwen the wordfreq project and
+      prints each status change while it waits (20 to 60 minutes), then the 36 checks, and where the report is
+      (`~/qwen-home/data/logs/e2e/latest.md`). If anything failed, paste that report into the chat.
+- [ ] As pytest instead (a test per check): `~/qwen-home/venv/bin/pip install pytest`, then
+      `QWEN_E2E=1 ~/qwen-home/venv/bin/python -m pytest ~/qwen-home/app/tests/e2e -v`.
+- [ ] To grade again without building again: `qwenbot e2e --project ID` (the id is in the report), or a folder:
+      `qwenbot e2e --grade "~/Qwen Projects/word-frequency-cli-e2e-test"`.
+- [ ] The open panel shows what you said, as heard, beside the orb, and Qwen's replies only in the Chat tab.
+
+## 12. Echo cancellation and staying warm (decision 62)
+
+- [ ] After the update, open Qwen and run `grep -E "echo cancellation|couldn't start" ~/qwen-home/data/logs/app.log
+      | tail -5`. Wanted: "speakers ready (...); microphone on, echo cancellation on" and "stream: connecting (...,
+      echo cancellation on)", with no "couldn't start" after it. If it still says off, send me those lines and the
+      "echo cancellation formats" line.
+- [ ] With it on: Qwen no longer stops or starts its answers over by itself, and saying "Qwen, stop" over it works.
+- [ ] Ask something, wait 20 minutes, ask again: the second answer starts in about a second, not 13 to 21.
